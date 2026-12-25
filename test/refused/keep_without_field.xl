@@ -1,0 +1,10 @@
+// expect: `unknown = keep` needs a field
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown
+from "std" import String, Vec, Option
+
+@ulak(unknown = keep)
+struct A {
+    @field(1) a: i32
+}
+
+@entry fn main() -> i32 { return 0 }

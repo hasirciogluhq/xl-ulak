@@ -1,0 +1,13 @@
+// expect: no `ulakShape` fits this call
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown
+from "std" import String, Vec, Option
+
+@ulak
+class A {
+    @field(1) a: Vec<Vec<i32>>
+}
+
+from "github.com/hasirciogluhq/xl-ulak" import encode
+fn use(a: *A) -> String { return encode(a) }
+
+@entry fn main() -> i32 { return 0 }

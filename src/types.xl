@@ -1,0 +1,100 @@
+// What a field may be. Every type a field can have implements one of these interfaces or has its own overload in codec.xl, so
+// the code for it is picked while the program is compiled. `@ulak` writes the `impl` of a message, an enum or a oneof.
+
+/// A struct or class with `@ulak`.
+export interface UlakMessage {
+    /// The full name, `app.v1.User`.
+    fn ulakName(self) -> str
+}
+
+/// An enum of numbers with `@ulak`.
+export interface UlakEnum {
+    fn ulakName(self) -> str
+    fn ulakNumber(self) -> i32
+    fn ulakSetNumber(self, v: i32)
+    /// The name and the number of the member `i`; an empty name behind the last one.
+    fn ulakMember(self, i: usize) -> str
+    fn ulakMemberNumber(self, i: usize) -> i32
+}
+
+export interface UlakInt {
+    fn ulakInt(self) -> i64
+    fn ulakSetInt(self, v: i64)
+    fn ulakBits(self) -> u32
+}
+
+export interface UlakUint {
+    fn ulakUint(self) -> u64
+    fn ulakSetUint(self, v: u64)
+    fn ulakBits(self) -> u32
+}
+
+impl UlakInt for i8 {
+    fn ulakInt(self) -> i64 { return *self as i64 }
+    fn ulakSetInt(self, v: i64) { *self = v as i8 }
+    fn ulakBits(self) -> u32 { return 8 }
+}
+
+impl UlakUint for u8 {
+    fn ulakUint(self) -> u64 { return *self as u64 }
+    fn ulakSetUint(self, v: u64) { *self = v as u8 }
+    fn ulakBits(self) -> u32 { return 8 }
+}
+
+impl UlakInt for i16 {
+    fn ulakInt(self) -> i64 { return *self as i64 }
+    fn ulakSetInt(self, v: i64) { *self = v as i16 }
+    fn ulakBits(self) -> u32 { return 16 }
+}
+
+impl UlakUint for u16 {
+    fn ulakUint(self) -> u64 { return *self as u64 }
+    fn ulakSetUint(self, v: u64) { *self = v as u16 }
+    fn ulakBits(self) -> u32 { return 16 }
+}
+
+impl UlakInt for i32 {
+    fn ulakInt(self) -> i64 { return *self as i64 }
+    fn ulakSetInt(self, v: i64) { *self = v as i32 }
+    fn ulakBits(self) -> u32 { return 32 }
+}
+
+impl UlakUint for u32 {
+    fn ulakUint(self) -> u64 { return *self as u64 }
+    fn ulakSetUint(self, v: u64) { *self = v as u32 }
+    fn ulakBits(self) -> u32 { return 32 }
+}
+
+impl UlakInt for i64 {
+    fn ulakInt(self) -> i64 { return *self as i64 }
+    fn ulakSetInt(self, v: i64) { *self = v as i64 }
+    fn ulakBits(self) -> u32 { return 64 }
+}
+
+impl UlakUint for u64 {
+    fn ulakUint(self) -> u64 { return *self as u64 }
+    fn ulakSetUint(self, v: u64) { *self = v as u64 }
+    fn ulakBits(self) -> u32 { return 64 }
+}
+
+// How a field is written, beside its type. `@field` and the builder turn their options into these.
+
+/// Written also when it is zero or empty: the reader can tell it from a field that is not there.
+export const ALWAYS: u32 = 1
+/// Protobuf: `sint32`, `sint64`. The Ulak format writes every signed number this way.
+export const ZIGZAG: u32 = 2
+/// Always 4 or 8 bytes: shorter than a varint for numbers that are mostly large, such as hashes.
+export const FIXED: u32 = 4
+/// A `String` of any bytes instead of UTF-8 text.
+export const BYTES: u32 = 8
+/// Protobuf: a list of numbers with a key for each one.
+export const EXPANDED: u32 = 16
+
+/// The kinds of value a format can tell apart on the wire.
+export enum Shape: u32 {
+    Varint = 0
+    Fixed4
+    Fixed8
+    /// A length and that many bytes: text, bytes or a message.
+    Block
+}

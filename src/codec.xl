@@ -1,0 +1,218 @@
+// How a value of each type goes through a format: the one place that knows the types, for every format.
+//
+// A format is a writer and a reader, two classes with the methods called here (docs/formats.md). The functions are generic
+// over them and are overloaded by the type of the value, so which one runs is decided while the program is compiled. A type
+// that cannot be a field (`Vec<Vec<T>>`, `Option<Vec<T>>`, a class without `@ulak`) has no overload: the error is E0404.
+from "std" import String, Vec, Option, Box, boxOf, format
+from "types" import UlakMessage, UlakEnum, UlakInt, UlakUint, Shape, ALWAYS, FIXED, BYTES
+
+// ---- the shape of a type on the wire ----
+
+fn numberShape(bits: u32, o: u32) -> Shape {
+    if (o & FIXED) == 0 { return Shape.Varint }
+    return bits == 64 ? Shape.Fixed8 : Shape.Fixed4
+}
+
+export fn ulakShape<T: UlakInt>(p: *T, o: u32) -> Shape { return numberShape(p.ulakBits(), o) }
+export fn ulakShape<T: UlakUint>(p: *T, o: u32) -> Shape { return numberShape(p.ulakBits(), o) }
+export fn ulakShape<T: UlakEnum>(p: *T, o: u32) -> Shape { return Shape.Varint }
+export fn ulakShape<T: UlakMessage>(p: *T, o: u32) -> Shape { return Shape.Block }
+export fn ulakShape(p: *bool, o: u32) -> Shape { return Shape.Varint }
+export fn ulakShape(p: *f32, o: u32) -> Shape { return Shape.Fixed4 }
+export fn ulakShape(p: *f64, o: u32) -> Shape { return Shape.Fixed8 }
+export fn ulakShape(p: *String, o: u32) -> Shape { return Shape.Block }
+export fn ulakShape<T: UlakMessage>(p: *Box<T>, o: u32) -> Shape { return Shape.Block }
+
+// ---- a new value ----
+
+export fn ulakFresh<T: UlakInt>(p: *T) -> T { return 0 as T }
+export fn ulakFresh<T: UlakUint>(p: *T) -> T { return 0 as T }
+export fn ulakFresh<T: UlakEnum>(p: *T) -> T { return 0 as T }
+export fn ulakFresh<T: UlakMessage>(p: *T) -> T {
+    local v = p.ulakNew()
+    local d = Defaults()
+    v.ulakDefaults(&d)
+    return v
+}
+export fn ulakFresh<T: UlakMessage>(p: *Box<T>) -> Box<T> { return boxOf(ulakFresh(nil as *T)) }
+export fn ulakFresh(p: *bool) -> bool { return false }
+export fn ulakFresh(p: *f32) -> f32 { return 0.0 }
+export fn ulakFresh(p: *f64) -> f64 { return 0.0 }
+export fn ulakFresh(p: *String) -> String { return String() }
+
+/// Hands the defaults of a message on to the messages in its fields.
+export class Defaults {
+    depth: u32
+
+    fn init(self) { self.depth = 0 }
+
+    fn field<T>(self, p: *T) { defaultsOf(p, self) }
+}
+
+fn defaultsOf<T: UlakMessage>(p: *T, d: *Defaults) { p.ulakDefaults(d) }
+fn defaultsOf<T: UlakEnum>(p: *T, d: *Defaults) { }
+fn defaultsOf<T: UlakInt>(p: *T, d: *Defaults) { }
+fn defaultsOf<T: UlakUint>(p: *T, d: *Defaults) { }
+fn defaultsOf<T>(p: *Box<T>, d: *Defaults) { }
+fn defaultsOf<T>(p: *Vec<T>, d: *Defaults) { }
+fn defaultsOf<T>(p: *Option<T>, d: *Defaults) { }
+fn defaultsOf(p: *bool, d: *Defaults) { }
+fn defaultsOf(p: *f32, d: *Defaults) { }
+fn defaultsOf(p: *f64, d: *Defaults) { }
+fn defaultsOf(p: *String, d: *Defaults) { }
+
+// ---- write ----
+//
+// `n` is the number of the field, 0 for an element of a list. Outside a list a zero or empty value is left out unless `o`
+// has `ALWAYS`: the reader starts with the same value. A message counts as empty when nothing of it is written.
+
+fn silent(n: u32, o: u32) -> bool { return n != 0 && (o & ALWAYS) == 0 }
+
+export fn ulakPut<W, T: UlakInt>(w: *W, n: u32, p: *T, o: u32) {
+    local v = p.ulakInt()
+    if v == 0 && silent(n, o) { return }
+    w.int(n, v, p.ulakBits(), o)
+}
+
+export fn ulakPut<W, T: UlakUint>(w: *W, n: u32, p: *T, o: u32) {
+    local v = p.ulakUint()
+    if v == 0 && silent(n, o) { return }
+    w.uint(n, v, p.ulakBits(), o)
+}
+
+export fn ulakPut<W, T: UlakEnum>(w: *W, n: u32, p: *T, o: u32) {
+    local v = p.ulakNumber()
+    if v == 0 && silent(n, o) { return }
+    w.enumNumber(n, v)
+}
+
+export fn ulakPut<W, T: UlakMessage>(w: *W, n: u32, p: *T, o: u32) {
+    local f = w.open(n)
+    p.ulakWrite(w)
+    w.close(&f, silent(n, o))
+}
+
+/// A box is written as what is in it.
+export fn ulakPut<W, T: UlakMessage>(w: *W, n: u32, p: *Box<T>, o: u32) { ulakPut(w, n, p.get(), o) }
+
+export fn ulakPut<W>(w: *W, n: u32, p: *bool, o: u32) {
+    if !*p && silent(n, o) { return }
+    w.flag(n, *p)
+}
+
+/// The bits decide what zero is, so -0.0 is written.
+export fn ulakPut<W>(w: *W, n: u32, p: *f32, o: u32) {
+    local bits = *(p as *u32)
+    if bits == 0 && silent(n, o) { return }
+    w.float(n, bits)
+}
+
+export fn ulakPut<W>(w: *W, n: u32, p: *f64, o: u32) {
+    local bits = *(p as *u64)
+    if bits == 0 && silent(n, o) { return }
+    w.double(n, bits)
+}
+
+export fn ulakPut<W>(w: *W, n: u32, p: *String, o: u32) {
+    if p.length() == 0 && silent(n, o) { return }
+    w.block(n, p)
+}
+
+export fn ulakPut<W, T>(w: *W, n: u32, p: *Option<T>, o: u32) {
+    local shape = ulakShape(nil as *T, o)
+    switch *p {
+        case Option.Some(v) { ulakPut(w, n, &v, o | ALWAYS) }
+        case Option.None { }
+    }
+}
+
+export fn ulakPut<W, T>(w: *W, n: u32, p: *Vec<T>, o: u32) {
+    if p.length() == 0 { return }
+    local f = w.list(n, ulakShape(nil as *T, o), o)
+    for v in *p { ulakPut(w, 0 as u32, v, o) }
+    w.closeList(&f)
+}
+
+// ---- read ----
+//
+// True when the value was taken. `r.accept` compares the kind of value on the wire with the field: a format either fails or
+// skips a value of another kind.
+
+export fn ulakGet<R, T: UlakInt>(r: *R, p: *T, o: u32) -> bool {
+    if !r.accept(ulakShape(p, o)) { return false }
+    p.ulakSetInt(r.int(p.ulakBits(), o))
+    return true
+}
+
+export fn ulakGet<R, T: UlakUint>(r: *R, p: *T, o: u32) -> bool {
+    if !r.accept(ulakShape(p, o)) { return false }
+    p.ulakSetUint(r.uint(p.ulakBits(), o))
+    return true
+}
+
+export fn ulakGet<R, T: UlakEnum>(r: *R, p: *T, o: u32) -> bool {
+    if !r.accept(Shape.Varint) { return false }
+    p.ulakSetNumber(r.enumNumber())
+    return true
+}
+
+export fn ulakGet<R, T: UlakMessage>(r: *R, p: *T, o: u32) -> bool {
+    if !r.accept(Shape.Block) { return false }
+    local f = r.open()
+    p.ulakRead(r)
+    r.close(&f)
+    return true
+}
+
+export fn ulakGet<R, T: UlakMessage>(r: *R, p: *Box<T>, o: u32) -> bool { return ulakGet(r, p.get(), o) }
+
+export fn ulakGet<R>(r: *R, p: *bool, o: u32) -> bool {
+    if !r.accept(Shape.Varint) { return false }
+    *p = r.flag()
+    return true
+}
+
+export fn ulakGet<R>(r: *R, p: *f32, o: u32) -> bool {
+    if !r.accept(Shape.Fixed4) { return false }
+    *(p as *u32) = r.fixed4()
+    return true
+}
+
+export fn ulakGet<R>(r: *R, p: *f64, o: u32) -> bool {
+    if !r.accept(Shape.Fixed8) { return false }
+    *(p as *u64) = r.fixed8()
+    return true
+}
+
+export fn ulakGet<R>(r: *R, p: *String, o: u32) -> bool {
+    if !r.accept(Shape.Block) { return false }
+    r.block(p, (o & BYTES) == 0)
+    return true
+}
+
+/// A second value for the same field goes on where the first one ended, which joins two halves of a message.
+export fn ulakGet<R, T>(r: *R, p: *Option<T>, o: u32) -> bool {
+    switch *p {
+        case Option.Some(v) { return ulakGet(r, &v, o) }
+        case Option.None {
+            local v = ulakFresh(nil as *T)
+            if !ulakGet(r, &v, o) { return false }
+            *p = Option.Some(v)
+            return true
+        }
+    }
+}
+
+export fn ulakGet<R, T>(r: *R, p: *Vec<T>, o: u32) -> bool {
+    local f = r.list(ulakShape(nil as *T, o))
+    while r.item(&f) {
+        local v = ulakFresh(nil as *T)
+        ulakGet(r, &v, o)
+        if r.failed {
+            r.trace(format("[{}]", p.length() as u64).asStr())
+            return true
+        }
+        p.push(v)
+    }
+    return true
+}

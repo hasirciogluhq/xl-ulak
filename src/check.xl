@@ -1,0 +1,250 @@
+// The rules of a message: `min`, `max` and `pattern`, checked after every decode and by `check`.
+from "std" import String, Vec, Option, Result, Box, format
+from "std/encoding/utf8" import utf8Valid, utf8Count
+from "std/regex" import Regex, regexCompile
+from "std/thread" import Mutex, mutexLock, mutexUnlock
+from "types" import UlakMessage, UlakEnum, UlakInt, UlakUint, BYTES
+from "problem" import Problem, ProblemKind
+
+/// Which of the two ends a `Range` has.
+export const HAS_MIN: u32 = 1
+export const HAS_MAX: u32 = 2
+
+/// `min` and `max` of a field, as a whole number and as a float: the type of the field picks the one it needs.
+export struct Range {
+    ends: u32
+    min: i64
+    max: i64
+    realMin: f64
+    realMax: f64
+}
+
+export class Checker {
+    failed: bool
+    problem: Problem
+
+    fn init(self) {
+        self.failed = false
+        self.problem = Problem(ProblemKind.Invalid, "")
+    }
+
+    fn fail(self, kind: ProblemKind, message: String) {
+        if self.failed { return }
+        self.failed = true
+        self.problem = Problem(kind, message.asStr())
+    }
+
+    fn trace(self, name: str) {
+        if self.failed { self.problem.within(name) }
+    }
+
+    /// What the type itself asks for: UTF-8 in a text, and the rules of a message inside.
+    fn field<T>(self, name: str, p: *T, o: u32) {
+        if self.failed { return }
+        checkValue(self, p, o)
+        self.trace(name)
+    }
+
+    /// `min` and `max`: the value of a number, the characters of a text (bytes with `bytes`), the elements of a list.
+    fn range<T>(self, name: str, p: *T, o: u32, ends: u32, min: i64, max: i64, realMin: f64, realMax: f64) {
+        if self.failed { return }
+        local r = Range { ends: ends, min: min, max: max, realMin: realMin, realMax: realMax }
+        checkRange(self, p, o, &r)
+        self.trace(name)
+    }
+
+    fn pattern<T>(self, name: str, p: *T, pattern: str) {
+        if self.failed { return }
+        checkPattern(self, p, pattern)
+        self.trace(name)
+    }
+}
+
+// ---- the type itself ----
+
+fn checkValue<T: UlakInt>(c: *Checker, p: *T, o: u32) { }
+fn checkValue<T: UlakUint>(c: *Checker, p: *T, o: u32) { }
+fn checkValue<T: UlakEnum>(c: *Checker, p: *T, o: u32) { }
+fn checkValue<T: UlakMessage>(c: *Checker, p: *T, o: u32) { p.ulakCheck(c) }
+fn checkValue<T: UlakMessage>(c: *Checker, p: *Box<T>, o: u32) { checkValue(c, p.get(), o) }
+fn checkValue(c: *Checker, p: *bool, o: u32) { }
+fn checkValue(c: *Checker, p: *f32, o: u32) { }
+fn checkValue(c: *Checker, p: *f64, o: u32) { }
+
+fn checkValue(c: *Checker, p: *String, o: u32) {
+    if (o & BYTES) == 0 && !utf8Valid(p) { c.fail(ProblemKind.BadText, String("the text is not valid UTF-8")) }
+}
+
+fn checkValue<T>(c: *Checker, p: *Option<T>, o: u32) {
+    switch *p {
+        case Option.Some(v) { checkValue(c, &v, o) }
+        case Option.None { }
+    }
+}
+
+fn checkValue<T>(c: *Checker, p: *Vec<T>, o: u32) {
+    for v, i in *p {
+        checkValue(c, v, o)
+        if c.failed {
+            c.trace(format("[{}]", i as u64).asStr())
+            return
+        }
+    }
+}
+
+// ---- min and max ----
+
+export fn wholeInRange(c: *Checker, v: i64, unit: str, r: *Range) {
+    if (r.ends & HAS_MIN) != 0 && v < r.min { c.fail(ProblemKind.Invalid, format("must be at least {}{}", r.min, unit)) }
+    if (r.ends & HAS_MAX) != 0 && v > r.max { c.fail(ProblemKind.Invalid, format("must be at most {}{}", r.max, unit)) }
+}
+
+/// Written as `!(v >= min)`, so that NaN is outside every range.
+export fn realInRange(c: *Checker, v: f64, r: *Range) {
+    if (r.ends & HAS_MIN) != 0 && !(v >= r.realMin) { c.fail(ProblemKind.Invalid, format("must be at least {}", r.realMin)) }
+    if (r.ends & HAS_MAX) != 0 && !(v <= r.realMax) { c.fail(ProblemKind.Invalid, format("must be at most {}", r.realMax)) }
+}
+
+export fn countInRange(c: *Checker, n: usize, unit: str, r: *Range) { wholeInRange(c, n as i64, unit, r) }
+
+/// An unsigned number above the largest `i64` is above every `max` and below no `min`.
+export fn unsignedInRange(c: *Checker, v: u64, r: *Range) {
+    if v > 0x7fffffffffffffff && (r.ends & HAS_MAX) != 0 {
+        c.fail(ProblemKind.Invalid, format("must be at most {}", r.max))
+    } else if v <= 0x7fffffffffffffff {
+        wholeInRange(c, v as i64, "", r)
+    }
+}
+
+export fn textInRange(c: *Checker, p: *String, o: u32, r: *Range) {
+    if (o & BYTES) != 0 {
+        countInRange(c, p.length(), " bytes", r)
+    } else {
+        wholeInRange(c, utf8Count(p), " characters", r)
+    }
+}
+
+fn checkRange<T: UlakInt>(c: *Checker, p: *T, o: u32, r: *Range) { wholeInRange(c, p.ulakInt(), "", r) }
+fn checkRange<T: UlakUint>(c: *Checker, p: *T, o: u32, r: *Range) { unsignedInRange(c, p.ulakUint(), r) }
+fn checkRange(c: *Checker, p: *f32, o: u32, r: *Range) { realInRange(c, *p as f64, r) }
+fn checkRange(c: *Checker, p: *f64, o: u32, r: *Range) { realInRange(c, *p, r) }
+fn checkRange(c: *Checker, p: *String, o: u32, r: *Range) { textInRange(c, p, o, r) }
+fn checkRange<T>(c: *Checker, p: *Vec<T>, o: u32, r: *Range) { countInRange(c, p.length(), " elements", r) }
+
+fn checkRange<T>(c: *Checker, p: *Option<T>, o: u32, r: *Range) {
+    switch *p {
+        case Option.Some(v) { checkRange(c, &v, o, r) }
+        case Option.None { }
+    }
+}
+
+// ---- pattern ----
+
+/// A compiled pattern. Patterns are part of the program, so they are compiled once and kept until it ends.
+class Compiled {
+    source: String
+    regex: Regex
+
+    fn init(self, source: str, regex: Regex) {
+        self.source = String(source)
+        self.regex = regex
+    }
+}
+
+global patterns: *Vec<*Compiled> = nil
+global patternsLock: Mutex
+
+/// The compiled `pattern`, nil when it is not a regular expression.
+fn compiled(pattern: str) -> *Regex {
+    mutexLock(&patternsLock)
+    defer mutexUnlock(&patternsLock)
+    if patterns == nil { patterns = new Vec<*Compiled>() }
+    for c in *patterns {
+        if (*c).source.equals(pattern) { return &(*c).regex }
+    }
+    switch regexCompile(&String(pattern)) {
+        case Result.Ok(r) {
+            local c = new Compiled(pattern, r)
+            patterns.push(c)
+            return &c.regex
+        }
+        case Result.Err(e) { return nil }
+    }
+}
+
+export fn textMatches(c: *Checker, p: *String, pattern: str) {
+    local r = compiled(pattern)
+    if r == nil {
+        c.fail(ProblemKind.BadDefinition, format("the pattern {} is not a regular expression", pattern))
+    } else if !r.isMatch(p) {
+        c.fail(ProblemKind.Invalid, format("must match {}", pattern))
+    }
+}
+
+fn checkPattern(c: *Checker, p: *String, pattern: str) { textMatches(c, p, pattern) }
+
+fn checkPattern<T>(c: *Checker, p: *Option<T>, pattern: str) {
+    switch *p {
+        case Option.Some(v) { checkPattern(c, &v, pattern) }
+        case Option.None { }
+    }
+}
+
+fn checkPattern<T>(c: *Checker, p: *Vec<T>, pattern: str) {
+    for v, i in *p {
+        checkPattern(c, v, pattern)
+        if c.failed {
+            c.trace(format("[{}]", i as u64).asStr())
+            return
+        }
+    }
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import same
+from "derive" import ulak
+from "message" import create, check, encode, decode
+
+@ulak
+class Rules {
+    @field(1, min = -5, max = 5) small: i32
+    @field(2, name = "user_name", min = 1, max = 3) name: String
+    @field(3, min = "0.5") share: f64
+    @field(4, pattern = "^[a-z]+$") tags: Vec<String>
+    @field(5, value = "a \"b\"") quoted: String
+    @field(6, value = "true") on: bool
+    @field(7, max = 10) big: Option<u64>
+}
+
+fn rule(r: *Rules, want: str) {
+    local p = check(r)
+    same(p.isSome() ? p.unwrap().text().asStr() : "", want)
+}
+
+@test fn rules() {
+    local r = create<Rules>()
+    same(r.quoted.asStr(), "a \"b\"")
+    assert!(r.on)
+    rule(&r, "user_name: must be at least 1 characters")
+    r.name = String("\xc3\xa7\xc3\xa7\xc3\xa7")
+    rule(&r, "share: must be at least 0.5")
+    r.share = 0.5
+    rule(&r, "")
+    r.small = 6
+    rule(&r, "small: must be at most 5")
+    r.small = -6
+    rule(&r, "small: must be at least -5")
+    r.small = 0
+    r.tags.push(String("a"))
+    r.tags.push(String("B"))
+    rule(&r, "tags[1]: must match ^[a-z]+$")
+    r.tags.pop()
+    r.big = Option.Some(0xffffffffffffffff as u64)
+    rule(&r, "big: must be at most 10")
+    r.big = Option.Some(10 as u64)
+    rule(&r, "")
+    r.name = String("abcd")
+    assert!(decode<Rules>(&encode(&r)).isErr())
+}
+#endif

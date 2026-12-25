@@ -1,0 +1,60 @@
+// The examples of README.md.
+from "std" import String, Vec, Option, Result, println
+from "github.com/hasirciogluhq/xl-ulak" import ulak, encode, decode, create, Catalog, Ulak, Record, encodeRecord, u64Type, i32Type, stringType, listType
+
+@ulak(package = "app.v1")
+class Address {
+    @field(1) street: String
+    @field(2, pattern = "^[0-9]{5}$") zip: String
+}
+
+@ulak(package = "app.v1", reserved = "6")
+class User {
+    @field(1) id: u64
+    @field(2, min = 1, max = 64) name: String
+    @field(3, value = 18, max = 150) age: i32
+    @field(4) tags: Vec<String>
+    @field(5) address: Option<Address>
+    @skip visits: u64
+}
+
+/// The same message without a class, for a definition that is only known at run time.
+fn inCode() -> String {
+    local catalog = Catalog()
+    catalog.add(Ulak("User").package("app.v1")
+        .field(1, "id", u64Type())
+        .field(2, "name", stringType().min(1).max(64))
+        .field(3, "age", i32Type().default(18).max(150))
+        .field(4, "tags", listType(stringType()))
+        .reserve(6, 6)
+        .build())
+    local user = Record(&catalog, "app.v1.User")
+    user.set("id", 7)
+    user.set("name", "Ada")
+    user.push("tags", "admin")
+    return encodeRecord(&user)
+}
+
+@entry fn main() -> i32 {
+    local user = create<User>()
+    user.id = 7
+    user.name = String("Ada")
+    user.tags.push(String("admin"))
+
+    local bytes = encode(&user)
+    println("{} bytes, the same in code: {}", bytes.length(), inCode().equals(&bytes))
+
+    switch decode<User>(&bytes) {
+        case Result.Ok(u) { println("{} is {} years old", u.name.asStr(), u.age) }
+        case Result.Err(p) { println("refused: {}", p.text().asStr()) }
+    }
+
+    local address = Address()
+    address.zip = String("123")
+    user.address = Option.Some(address)
+    switch decode<User>(&encode(&user)) {
+        case Result.Ok(u) { println("{}", u.name.asStr()) }
+        case Result.Err(p) { println("refused: {}", p.text().asStr()) }
+    }
+    return 0
+}

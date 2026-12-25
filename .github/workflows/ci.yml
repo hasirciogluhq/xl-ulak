@@ -1,0 +1,16 @@
+name: ci
+
+# Runs test/run.sh on Linux and Windows (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      run: test/run.sh

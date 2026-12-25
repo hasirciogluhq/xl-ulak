@@ -1,0 +1,698 @@
+// A message whose definition is only known at run time: built in code, or read from a file. It goes through the same writers,
+// readers and rules as a struct with `@ulak`, so the bytes are the same.
+//
+//   local r = Record(&catalog, "app.v1.User")
+//   r.set("id", 7)
+//   r.push("tags", "admin")
+//   local bytes = encodeRecord(&r)
+from "std" import String, Vec, Option, Result, format
+from "std/encoding/utf8" import utf8Valid
+from "std/str/num" import toI64, toU64, toF64
+from "types" import Shape, ALWAYS, FIXED, BYTES
+from "model" import Catalog, Ulak, Field, Type, Kind, UnknownRule
+from "unknown" import Unknown
+from "problem" import Problem, ProblemKind
+from "check" import Checker, Range, HAS_MIN, HAS_MAX, wholeInRange, realInRange, unsignedInRange, countInRange, textInRange, textMatches
+from "writer" import UlakWriter
+from "reader" import UlakReader, Limits, defaultLimits
+
+export enum ValueKind: u8 {
+    Int = 1
+    Uint
+    Real
+    Flag
+    Text
+    List
+    Record
+    /// An unknown field, as it came.
+    Raw
+}
+
+/// One value of a record. An enum is the `Int` of its member.
+export class Value {
+    kind: ValueKind
+    /// The number of the field in a record.
+    number: u32
+    /// The value of a number or a flag; the format of a `Raw`.
+    bits: u64
+    text: String
+    /// The elements of a list, the fields of a record.
+    items: Vec<Value>
+
+    fn init(self, kind: ValueKind) {
+        self.kind = kind
+        self.number = 0
+        self.bits = 0
+        self.text = String()
+        self.items = Vec<Value>()
+    }
+
+    /// The value as a whole number, 0 for a text or a list.
+    fn int(self) -> i64 { return self.kind == ValueKind.Real ? self.real() as i64 : self.bits as i64 }
+
+    fn uint(self) -> u64 { return self.kind == ValueKind.Real ? self.real() as u64 : self.bits }
+
+    fn real(self) -> f64 {
+        if self.kind == ValueKind.Real { return *(&self.bits as *f64) }
+        return self.kind == ValueKind.Uint ? self.bits as f64 : self.bits as i64 as f64
+    }
+
+    fn flag(self) -> bool { return self.bits != 0 }
+
+    fn length(self) -> usize { return self.items.length() }
+
+    /// The field with this number, nil when it is not there.
+    fn field(self, number: u32) -> *Value {
+        for v in self.items {
+            if v.number == number && v.kind != ValueKind.Raw { return v }
+        }
+        return nil
+    }
+
+    fn setReal(self, v: f64) {
+        local bits = v
+        self.kind = ValueKind.Real
+        self.bits = *(&bits as *u64)
+    }
+
+    fn remove(self, number: u32) {
+        for local i = self.items.length(); i > 0; i-- {
+            local v = self.items.get(i - 1)
+            if v.number == number && v.kind != ValueKind.Raw { self.items.remove(i - 1) }
+        }
+    }
+}
+
+export fn intValue(v: i64) -> Value {
+    local out = Value(ValueKind.Int)
+    out.bits = v as u64
+    return out
+}
+
+export fn uintValue(v: u64) -> Value {
+    local out = Value(ValueKind.Uint)
+    out.bits = v
+    return out
+}
+
+export fn realValue(v: f64) -> Value {
+    local out = Value(ValueKind.Real)
+    out.setReal(v)
+    return out
+}
+
+export fn flagValue(v: bool) -> Value {
+    local out = Value(ValueKind.Flag)
+    out.bits = v ? 1 : 0
+    return out
+}
+
+export fn textValue(v: str) -> Value {
+    local out = Value(ValueKind.Text)
+    out.text.append(v)
+    return out
+}
+
+/// The kind of value a type has, for one element.
+fn valueKind(catalog: *Catalog, owner: *Ulak, t: *Type) -> ValueKind {
+    if t.kind == Kind.Named { return isMessage(catalog, owner, t) ? ValueKind.Record : ValueKind.Int }
+    if t.kind == Kind.Text { return ValueKind.Text }
+    if t.kind == Kind.Bool { return ValueKind.Flag }
+    if t.kind == Kind.F32 || t.kind == Kind.F64 { return ValueKind.Real }
+    return t.kind as u32 >= Kind.U8 as u32 ? ValueKind.Uint : ValueKind.Int
+}
+
+fn isMessage(catalog: *Catalog, owner: *Ulak, t: *Type) -> bool {
+    local target = catalog.resolve(owner, &t.name)
+    return target != nil && !target.isEnum()
+}
+
+fn bitsOf(kind: Kind) -> u32 {
+    if kind == Kind.I8 || kind == Kind.U8 { return 8 }
+    if kind == Kind.I16 || kind == Kind.U16 { return 16 }
+    return kind == Kind.I32 || kind == Kind.U32 || kind == Kind.F32 ? 32 : 64
+}
+
+fn shapeOf(kind: ValueKind, t: *Type) -> Shape {
+    if kind == ValueKind.Text || kind == ValueKind.Record { return Shape.Block }
+    if t.kind == Kind.F32 { return Shape.Fixed4 }
+    if t.kind == Kind.F64 { return Shape.Fixed8 }
+    if t.kind == Kind.Bool || t.kind == Kind.Named || !t.has(FIXED) { return Shape.Varint }
+    return bitsOf(t.kind) == 64 ? Shape.Fixed8 : Shape.Fixed4
+}
+
+/// The number of a member of the enum `name`, or a number written as text.
+fn memberNumber(catalog: *Catalog, owner: *Ulak, t: *Type, name: *String) -> Option<i64> {
+    local n: i64 = 0
+    if toI64(name, &n) { return Option.Some(n) }
+    local e = catalog.resolve(owner, &t.name)
+    if e != nil {
+        for m in e.members {
+            if m.name.equals(name) { return Option.Some(m.number as i64) }
+        }
+    }
+    return Option.None
+}
+
+/// A new record of the message `m` with the defaults of its fields.
+export fn newRecord(catalog: *Catalog, m: *Ulak) -> Value {
+    local out = Value(ValueKind.Record)
+    for f in m.fields {
+        local kind = valueKind(catalog, m, &f.ty)
+        if f.ty.isPlain() && kind == ValueKind.Record {
+            local inner = newRecord(catalog, catalog.resolve(m, &f.ty.name))
+            inner.number = f.number
+            if inner.items.length() > 0 { out.items.push(inner) }
+        }
+        if !f.ty.hasDefault { continue }
+        local text = &f.ty.fallback
+        local v = Value(kind)
+        if f.ty.kind == Kind.Named {
+            v.bits = memberNumber(catalog, m, &f.ty, text).unwrapOr(0) as u64
+        } else if kind == ValueKind.Int {
+            local n: i64 = 0
+            toI64(text, &n)
+            v.bits = n as u64
+        } else if kind == ValueKind.Uint {
+            toU64(text, &v.bits)
+        } else if kind == ValueKind.Real {
+            local x: f64 = 0.0
+            toF64(text, &x)
+            v.setReal(x)
+        } else if kind == ValueKind.Flag {
+            v.bits = text.equals("true") ? 1 : 0
+        } else {
+            v.text.append(text)
+        }
+        v.number = f.number
+        out.items.push(v)
+    }
+    return out
+}
+
+/// A record and the message it is of. The catalog must live as long as the record.
+export class Record {
+    catalog: *Catalog
+    model: *Ulak
+    value: Value
+
+    /// Panics when the catalog has no message with this full name.
+    fn init(self, catalog: *Catalog, name: str) {
+        local m = catalog.find(name)
+        if m == nil || m.isEnum() { panic("Record: the catalog has no message with this name") }
+        self.catalog = catalog
+        self.model = m
+        self.value = newRecord(catalog, m)
+    }
+
+    /// The field `name`; a name the message does not have is a mistake of the program.
+    fn fieldOf(self, name: str) -> *Field {
+        local f = self.model.fieldNamed(name)
+        if f == nil { panic(format("Record: {} has no field {}", self.model.fullName().asStr(), name).cstr()) }
+        return f
+    }
+
+    /// `v` as the type of `f` holds it; panics when it is of another kind.
+    fn fitted(self, f: *Field, v: Value) -> Value {
+        local want = valueKind(self.catalog, self.model, &f.ty)
+        if v.kind == want { return v }
+        local number = v.kind == ValueKind.Int || v.kind == ValueKind.Uint || v.kind == ValueKind.Real
+        if want == ValueKind.Real && number { return realValue(v.real()) }
+        if want == ValueKind.Uint && v.kind == ValueKind.Int && v.int() >= 0 { return uintValue(v.uint()) }
+        if want == ValueKind.Int && v.kind == ValueKind.Uint && v.int() >= 0 { return intValue(v.int()) }
+        if want == ValueKind.Int && v.kind == ValueKind.Text && f.ty.kind == Kind.Named {
+            local n = memberNumber(self.catalog, self.model, &f.ty, &v.text)
+            if n.isSome() { return intValue(n.unwrap()) }
+        }
+        panic(format("Record: the value is of another type than {}", f.name.asStr()).cstr())
+    }
+
+    /// Sets a field; one of a oneof removes the others. An enum takes its number or the name of a member.
+    fn set(self, name: str, v: Value) {
+        local f = self.fieldOf(name)
+        if f.ty.group.length() > 0 {
+            for other in self.model.fields {
+                if other.ty.group.equals(&f.ty.group) { self.value.remove(other.number) }
+            }
+        }
+        self.value.remove(f.number)
+        local one = v.kind == ValueKind.List ? v : self.fitted(f, v)
+        one.number = f.number
+        self.value.items.push(one)
+    }
+
+    fn set(self, name: str, v: i64) { self.set(name, intValue(v)) }
+    fn set(self, name: str, v: u64) { self.set(name, uintValue(v)) }
+    fn set(self, name: str, v: f64) { self.set(name, realValue(v)) }
+    fn set(self, name: str, v: bool) { self.set(name, flagValue(v)) }
+    fn set(self, name: str, v: str) { self.set(name, textValue(v)) }
+    fn set(self, name: str, v: *String) { self.set(name, textValue(v.asStr())) }
+    fn set(self, name: str, v: Record) {
+        local inner = Value(ValueKind.Record)
+        inner.items = v.takeFields()
+        self.set(name, inner)
+    }
+
+    /// Adds an element to a list.
+    fn push(self, name: str, v: Value) {
+        local f = self.fieldOf(name)
+        if !f.ty.list { panic(format("Record: {} is no list", name).cstr()) }
+        local list = self.value.field(f.number)
+        if list == nil {
+            local fresh = Value(ValueKind.List)
+            fresh.number = f.number
+            self.value.items.push(fresh)
+            list = self.value.items.last()
+        }
+        list.items.push(self.fitted(f, v))
+    }
+
+    fn push(self, name: str, v: i64) { self.push(name, intValue(v)) }
+    fn push(self, name: str, v: u64) { self.push(name, uintValue(v)) }
+    fn push(self, name: str, v: f64) { self.push(name, realValue(v)) }
+    fn push(self, name: str, v: bool) { self.push(name, flagValue(v)) }
+    fn push(self, name: str, v: str) { self.push(name, textValue(v)) }
+    fn push(self, name: str, v: Record) {
+        local inner = Value(ValueKind.Record)
+        inner.items = v.takeFields()
+        self.push(name, inner)
+    }
+
+    /// Moves the fields out, which leaves this record empty.
+    fn takeFields(self) -> Vec<Value> {
+        local out = Vec<Value>()
+        while self.value.items.length() > 0 { out.push(self.value.items.pop()) }
+        out.reverse()
+        return out
+    }
+
+    /// The value of a field, nil when it is not there.
+    fn get(self, name: str) -> *Value { return self.value.field(self.fieldOf(name).number) }
+
+    fn has(self, name: str) -> bool { return self.get(name) != nil }
+
+    fn int(self, name: str) -> i64 {
+        local v = self.get(name)
+        return v == nil ? 0 as i64 : v.int()
+    }
+
+    fn uint(self, name: str) -> u64 {
+        local v = self.get(name)
+        return v == nil ? 0 as u64 : v.uint()
+    }
+
+    fn real(self, name: str) -> f64 {
+        local v = self.get(name)
+        return v == nil ? 0.0 : v.real()
+    }
+
+    fn flag(self, name: str) -> bool {
+        local v = self.get(name)
+        return v != nil && v.flag()
+    }
+
+    /// The text or the bytes of a field, empty when it is not there.
+    fn text(self, name: str) -> String {
+        local v = self.get(name)
+        return v == nil ? String() : v.text.clone()
+    }
+
+    fn clear(self, name: str) { self.value.remove(self.fieldOf(name).number) }
+}
+
+/// The `f32` with these bits as an `f64`. The CPU changes the bits of a NaN when it converts one, so those move by hand.
+fn widen(bits: u32) -> f64 {
+    if (bits & 0x7fffffff) <= 0x7f800000 { return *(&bits as *f32) as f64 }
+    local wide = (bits >> 31) as u64 << 63 | 0x7ff0000000000000 | (bits & 0x7fffff) as u64 << 29
+    return *(&wide as *f64)
+}
+
+/// The bits of `v` as an `f32`.
+fn narrow(v: f64) -> u32 {
+    local bits = *(&v as *u64)
+    if (bits & 0x7fffffffffffffff) <= 0x7ff0000000000000 {
+        local x = v as f32
+        return *(&x as *u32)
+    }
+    local low = (bits >> 29) as u32 & 0x7fffff
+    return (bits >> 63) as u32 << 31 | 0x7f800000 | (low == 0 ? 0x400000 as u32 : low)
+}
+
+// ---- write ----
+
+/// Writes the fields of a record of `m` with the writer of any format.
+export fn writeRecord<W>(w: *W, catalog: *Catalog, m: *Ulak, v: *Value) {
+    local extra = Unknown()
+    for x in v.items {
+        if x.kind == ValueKind.Raw { extra.add(x.bits as u8, x.number, x.text.clone()) }
+    }
+    if extra.length() > 0 { w.keep(&extra) }
+    for f in m.fields {
+        local x = v.field(f.number)
+        if x == nil { continue }
+        local kind = valueKind(catalog, m, &f.ty)
+        if f.ty.list {
+            if x.items.length() == 0 { continue }
+            local frame = w.list(f.number, shapeOf(kind, &f.ty), f.ty.flags)
+            for e in x.items { writeValue(w, catalog, m, f, kind, 0 as u32, e, false) }
+            w.closeList(&frame)
+            continue
+        }
+        local present = f.ty.has(ALWAYS) || !f.ty.isPlain()
+        if !present && kind != ValueKind.Record && x.bits == 0 && x.text.length() == 0 { continue }
+        writeValue(w, catalog, m, f, kind, f.number, x, !present)
+    }
+    // The unknown fields live in `extra`, so they are written before it goes.
+    w.finish()
+}
+
+fn writeValue<W>(w: *W, catalog: *Catalog, m: *Ulak, f: *Field, kind: ValueKind, n: u32, v: *Value, leaveOut: bool) {
+    local t = &f.ty
+    if kind == ValueKind.Record {
+        local frame = w.open(n)
+        writeRecord(w, catalog, catalog.resolve(m, &t.name), v)
+        w.close(&frame, leaveOut)
+    } else if t.kind == Kind.Named {
+        w.enumNumber(n, v.int() as i32)
+    } else if kind == ValueKind.Int {
+        w.int(n, v.int(), bitsOf(t.kind), t.flags)
+    } else if kind == ValueKind.Uint {
+        w.uint(n, v.uint(), bitsOf(t.kind), t.flags)
+    } else if kind == ValueKind.Flag {
+        w.flag(n, v.flag())
+    } else if kind == ValueKind.Text {
+        w.block(n, &v.text)
+    } else if t.kind == Kind.F32 {
+        w.float(n, narrow(v.real()))
+    } else {
+        w.double(n, v.bits)
+    }
+}
+
+// ---- read ----
+
+/// Reads the fields of a message `m` into `v` with the reader of any format.
+export fn readRecord<R>(r: *R, catalog: *Catalog, m: *Ulak, v: *Value) {
+    while r.next() {
+        local f = m.fieldNumbered(r.number)
+        if f == nil {
+            if m.unknown == UnknownRule.Error {
+                r.refuse()
+            } else if m.unknown == UnknownRule.Keep {
+                local u = Unknown()
+                r.keep(&u)
+                for one in u.fields {
+                    local raw = Value(ValueKind.Raw)
+                    raw.number = one.number
+                    raw.bits = u.format as u64
+                    raw.text.append(&one.raw)
+                    v.items.push(raw)
+                }
+            } else {
+                r.skip()
+            }
+            continue
+        }
+        local kind = valueKind(catalog, m, &f.ty)
+        if f.ty.list {
+            local list = v.field(f.number)
+            if list == nil {
+                local fresh = Value(ValueKind.List)
+                fresh.number = f.number
+                v.items.push(fresh)
+                list = v.items.last()
+            }
+            local frame = r.list(shapeOf(kind, &f.ty))
+            while r.item(&frame) {
+                local x = freshValue(catalog, m, f, kind)
+                readValue(r, catalog, m, f, kind, &x)
+                if r.failed {
+                    r.trace(format("[{}]", list.items.length() as u64).asStr())
+                    break
+                }
+                list.items.push(x)
+            }
+            continue
+        }
+        // A message that comes in two parts goes on where the first one ended.
+        local old = v.field(f.number)
+        if old != nil && kind == ValueKind.Record {
+            readValue(r, catalog, m, f, kind, old)
+            continue
+        }
+        local x = freshValue(catalog, m, f, kind)
+        if !readValue(r, catalog, m, f, kind, &x) { continue }
+        if f.ty.group.length() > 0 {
+            for other in m.fields {
+                if other.ty.group.equals(&f.ty.group) { v.remove(other.number) }
+            }
+        }
+        v.remove(f.number)
+        x.number = f.number
+        v.items.push(x)
+    }
+    if r.failed {
+        local f = m.fieldNumbered(r.number)
+        if f != nil { r.trace(f.name.asStr()) }
+    }
+}
+
+fn freshValue(catalog: *Catalog, m: *Ulak, f: *Field, kind: ValueKind) -> Value {
+    return kind == ValueKind.Record ? newRecord(catalog, catalog.resolve(m, &f.ty.name)) : Value(kind)
+}
+
+fn readValue<R>(r: *R, catalog: *Catalog, m: *Ulak, f: *Field, kind: ValueKind, v: *Value) -> bool {
+    local t = &f.ty
+    if !r.accept(shapeOf(kind, t)) { return false }
+    if kind == ValueKind.Record {
+        local frame = r.open()
+        readRecord(r, catalog, catalog.resolve(m, &t.name), v)
+        r.close(&frame)
+    } else if t.kind == Kind.Named {
+        v.bits = r.enumNumber() as i64 as u64
+    } else if kind == ValueKind.Int {
+        v.bits = r.int(bitsOf(t.kind), t.flags) as u64
+    } else if kind == ValueKind.Uint {
+        v.bits = r.uint(bitsOf(t.kind), t.flags)
+    } else if kind == ValueKind.Flag {
+        v.bits = r.flag() ? 1 : 0
+    } else if kind == ValueKind.Text {
+        r.block(&v.text, !t.has(BYTES))
+    } else if t.kind == Kind.F32 {
+        local bits = r.fixed4()
+        v.setReal(widen(bits))
+    } else {
+        v.bits = r.fixed8()
+    }
+    return true
+}
+
+// ---- rules ----
+
+fn rangeOf(t: *Type) -> Range {
+    local r = Range { ends: 0, min: 0, max: 0, realMin: 0.0, realMax: 0.0 }
+    if t.low.length() > 0 {
+        r.ends = r.ends | HAS_MIN
+        toF64(&t.low, &r.realMin)
+        if !toI64(&t.low, &r.min) { r.min = r.realMin as i64 }
+    }
+    if t.high.length() > 0 {
+        r.ends = r.ends | HAS_MAX
+        toF64(&t.high, &r.realMax)
+        if !toI64(&t.high, &r.max) { r.max = r.realMax as i64 }
+    }
+    return r
+}
+
+/// Checks the rules of a record of `m`, in the order of the fields.
+fn checkFields(c: *Checker, catalog: *Catalog, m: *Ulak, v: *Value) {
+    for f in m.fields {
+        if c.failed { return }
+        local x = v.field(f.number)
+        local kind = valueKind(catalog, m, &f.ty)
+        if f.ty.list && x != nil {
+            for e, i in x.items {
+                checkOne(c, catalog, m, f, kind, e, false)
+                if c.failed {
+                    c.trace(format("[{}]", i as u64).asStr())
+                    break
+                }
+            }
+        }
+        local range = rangeOf(&f.ty)
+        if f.ty.list && !c.failed && range.ends != 0 { countInRange(c, x == nil ? 0 as usize : x.items.length(), " elements", &range) }
+        if !f.ty.list {
+            if x != nil {
+                checkOne(c, catalog, m, f, kind, x, true)
+            } else if f.ty.isPlain() && kind != ValueKind.Record {
+                // A field that is not there is zero, which has to keep the rules as well.
+                local zero = Value(kind)
+                checkOne(c, catalog, m, f, kind, &zero, true)
+            }
+        }
+        c.trace(f.name.asStr())
+    }
+}
+
+fn checkOne(c: *Checker, catalog: *Catalog, m: *Ulak, f: *Field, kind: ValueKind, v: *Value, ranged: bool) {
+    local t = &f.ty
+    if kind == ValueKind.Record { return checkFields(c, catalog, catalog.resolve(m, &t.name), v) }
+    if kind == ValueKind.Text && !t.has(BYTES) && !utf8Valid(&v.text) { return c.fail(ProblemKind.BadText, String("the text is not valid UTF-8")) }
+    local r = rangeOf(t)
+    if ranged && r.ends != 0 {
+        if kind == ValueKind.Text { textInRange(c, &v.text, t.flags, &r) }
+        if kind == ValueKind.Real { realInRange(c, v.real(), &r) }
+        if kind == ValueKind.Uint { unsignedInRange(c, v.uint(), &r) }
+        if kind == ValueKind.Int { wholeInRange(c, v.int(), "", &r) }
+    }
+    if t.regex.length() > 0 && kind == ValueKind.Text { textMatches(c, &v.text, t.regex.asStr()) }
+}
+
+// ---- the Ulak format ----
+
+/// The bytes of `r` in the Ulak format, the same as those of a struct with this definition.
+export fn encodeRecord(r: *Record) -> String {
+    local w = UlakWriter()
+    writeRecord(&w, r.catalog, r.model, &r.value)
+    return w.out.clone()
+}
+
+/// Reads a message with the full name `name` and checks its rules.
+export fn decodeRecord(catalog: *Catalog, name: str, input: *String) -> Result<Record, Problem> {
+    local limits = defaultLimits()
+    return decodeRecordWithin(catalog, name, input, &limits)
+}
+
+export fn decodeRecordWithin(catalog: *Catalog, name: str, input: *String, limits: *Limits) -> Result<Record, Problem> {
+    local out = Record(catalog, name)
+    local r = UlakReader(input, limits)
+    readRecord(&r, catalog, out.model, &out.value)
+    if r.failed { return Result.Err(r.problem.clone()) }
+    switch checkRecord(&out) {
+        case Option.Some(p) { return Result.Err(p) }
+        case Option.None { return Result.Ok(out) }
+    }
+}
+
+/// The first rule `r` breaks.
+export fn checkRecord(r: *Record) -> Option<Problem> {
+    local c = Checker()
+    checkFields(&c, r.catalog, r.model, &r.value)
+    if c.failed { return Option.Some(c.problem.clone()) }
+    return Option.None
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import hex, same
+from "derive" import ulak
+from "message" import encode, create, modelOf
+from "model" import u64Type, i64Type, u16Type, f32Type, stringType, boolType, namedType, listType
+
+@ulak(package = "shop.v1")
+enum State: i32 {
+    Open = 0
+    Paid = 1
+    Sent = -2
+}
+
+@ulak(package = "shop.v1")
+class Item {
+    @field(1) sku: String
+    @field(3, value = 1, min = 1) count: u16
+    @field(9) price: f32
+}
+
+@ulak(package = "shop.v1", reserved = "6-8")
+class Order {
+    @field(1) id: u64
+    @field(2, min = 1, max = 3) items: Vec<Item>
+    @field(3) state: State
+    @field(4) note: Option<String>
+    @field(5) states: Vec<State>
+    @field(20, fixed) stamp: i64
+}
+
+fn shop() -> Catalog {
+    local c = Catalog()
+    c.add(Ulak("State").package("shop.v1").member(0, "Open").member(1, "Paid").member(-2, "Sent").build())
+    c.add(Ulak("Order").package("shop.v1").reserve(6, 8)
+        .field(1, "id", u64Type())
+        .field(2, "items", listType(namedType("Item")).min(1).max(3))
+        .field(3, "state", namedType("State"))
+        .field(4, "note", stringType().optional())
+        .field(5, "states", namedType("State").list())
+        .field(20, "stamp", i64Type().fixed())
+        .build())
+    c.add(Ulak("Item").package("shop.v1")
+        .field(1, "sku", stringType())
+        .field(3, "count", u16Type().default(1).min(1))
+        .field(9, "price", f32Type())
+        .build())
+    return c
+}
+
+@test fn sameBytes() {
+    local o = create<Order>()
+    o.id = 99
+    local i = create<Item>()
+    i.sku = String("tea")
+    i.price = 2.5
+    o.items.push(i)
+    o.state = State.Sent
+    o.note = Option.Some(String())
+    o.states.push(State.Paid)
+    o.states.push(State.Open)
+    o.stamp = -5
+
+    for local k = 0; k < 2; k++ {
+        local c = k == 0 ? shop() : modelOf<Order>()
+        assert!(c.check().isNone())
+        local r = Record(&c, "shop.v1.Order")
+        r.set("id", 99)
+        local item = Record(&c, "shop.v1.Item")
+        item.set("sku", "tea")
+        item.set("price", 2.5)
+        r.push("items", item)
+        r.set("state", "Sent")
+        r.set("note", "")
+        r.push("states", 1)
+        r.push("states", "Open")
+        r.set("stamp", -5)
+        local bytes = encodeRecord(&r)
+        same(hex(&bytes).asStr(), hex(&encode(&o)).asStr())
+        local back = decodeRecord(&c, "shop.v1.Order", &bytes)
+        assert!(back.isOk())
+        local b = back.unwrap()
+        assert!(encodeRecord(&b).equals(&bytes))
+        assert!(b.int("state") == -2)
+        assert!(b.get("items").length() == 1)
+    }
+}
+
+@test fn rules() {
+    local c = shop()
+    local r = Record(&c, "shop.v1.Order")
+    same(checkRecord(&r).unwrap().text().asStr(), "items: must be at least 1 elements")
+    local item = Record(&c, "shop.v1.Item")
+    item.set("count", 0)
+    r.push("items", item)
+    same(checkRecord(&r).unwrap().text().asStr(), "items[0].count: must be at least 1")
+}
+
+@test fn definitions() {
+    local c = Catalog()
+    c.add(Ulak("A").field(1, "b", namedType("B")))
+    same(c.check().unwrap().text().asStr(), "A.b: there is no type B")
+    c.add(Ulak("B").field(1, "a", namedType("A")))
+    same(c.check().unwrap().text().asStr(), "A.b: a message inside itself is optional or in a list")
+    c.add(Ulak("A").field(1, "b", boolType()).field(1, "c", boolType()))
+    same(c.check().unwrap().text().asStr(), "A.c: the number 1 is taken by b")
+    c.add(Ulak("A").field(19000, "b", boolType()))
+    assert!(c.check().unwrap().text().contains("19000 is no field number"))
+    c.add(Ulak("A").reserve(2, 4).field(3, "b", boolType()))
+    same(c.check().unwrap().text().asStr(), "A.b: the number 3 is reserved")
+    c.add(Ulak("A").field(3, "b", stringType().pattern("(")))
+    same(c.check().unwrap().text().asStr(), "A.b: the pattern is not a regular expression")
+}
+#endif

@@ -1,0 +1,511 @@
+// The Ulak format, read (docs/format.md). The input is not trusted: every length is compared with what is left before it is
+// used, and `Limits` bounds the depth, the size and the number of elements.
+//
+// The first thing that is wrong ends the decode: `failed` is set, every later call returns zero or false, and the messages
+// on the way out put the names of their fields into `problem.path`.
+from "std" import String, Vec, format
+from "std/encoding/utf8" import utf8Valid
+from "std/str" import fromParts
+from "types" import Shape, FIXED
+from "problem" import Problem, ProblemKind
+from "codec" import ulakGet, ulakFresh
+from "buffer" import unzigzag, fitsInt, fitsUint
+from "unknown" import Unknown
+from "writer" import Wire, ULAK_VERSION_1, FORMAT_ULAK
+
+/// What a decode accepts. The defaults suit messages between services; lower them for a public endpoint.
+export struct Limits {
+    /// Bytes of the whole input.
+    size: usize
+    /// Messages inside messages.
+    depth: u32
+    /// Elements of all lists together.
+    items: usize
+}
+
+export fn defaultLimits() -> Limits {
+    return Limits { size: 64 * 1024 * 1024, depth: 100, items: 4 * 1024 * 1024 }
+}
+
+/// The highest number a field can have, as in Protobuf.
+export const MAX_FIELD: u64 = 536870911
+
+/// What `open` and `list` leave to `close` and `item`.
+export struct ReadFrame {
+    end: usize
+    outerEnd: usize
+    number: u32
+    wire: Wire
+}
+
+export class UlakReader {
+    data: *u8
+    at: usize
+    /// The end of the message or list that is being read.
+    end: usize
+    /// The field whose key was read last, and the kind of its value.
+    number: u32
+    wire: Wire
+    depth: u32
+    items: usize
+    limits: Limits
+    failed: bool
+    problem: Problem
+
+    /// Reads `input`, which must live as long as the reader.
+    fn init(self, input: *String, limits: *Limits) {
+        self.data = input.ptr
+        self.at = 1
+        self.end = input.length()
+        self.number = 0
+        self.wire = Wire.Zero
+        self.depth = 0
+        self.items = 0
+        self.limits = *limits
+        self.failed = false
+        self.problem = Problem(ProblemKind.Malformed, "")
+        if self.end > limits.size {
+            self.fail(ProblemKind.LimitExceeded, "the input is longer than the limit")
+        } else if self.end == 0 {
+            self.fail(ProblemKind.Truncated, "the input is empty")
+        } else if self.data[0] != ULAK_VERSION_1 {
+            self.fail(ProblemKind.BadVersion, "the input is not a message of the Ulak format, version 1")
+        }
+    }
+
+    /// The value of the current field, of any type a field can have; false when it was skipped.
+    fn field<T>(self, p: *T, o: u32) -> bool { return ulakGet(self, p, o) }
+
+    /// A new value of the type `p` points to, with its defaults.
+    fn fresh<T>(self, p: *T) -> T { return ulakFresh(p) }
+
+    fn fail(self, kind: ProblemKind, message: str) {
+        if self.failed { return }
+        self.failed = true
+        self.problem = Problem(kind, message)
+        self.problem.offset = self.at
+    }
+
+    /// Puts the name of the field that failed in front of the path.
+    fn trace(self, name: str) {
+        if name.len > 0 { self.problem.within(name) }
+    }
+
+    fn varint(self) -> u64 {
+        local v: u64 = 0
+        local shift: u64 = 0
+        while !self.failed {
+            if self.at >= self.end {
+                self.fail(ProblemKind.Truncated, "the input ends inside a number")
+                break
+            }
+            local b = self.data[self.at]
+            if (shift == 63 && b > 1) || (b == 0 && shift > 0) {
+                self.fail(ProblemKind.Malformed, "a number is longer than it needs to be")
+                break
+            }
+            self.at++
+            v = v | (b & 0x7f) as u64 << shift
+            if b < 0x80 { return v }
+            shift += 7
+        }
+        return 0
+    }
+
+    /// The number of bytes of a block, all of them inside the message.
+    fn length(self) -> usize {
+        local n = self.varint()
+        if n > (self.end - self.at) as u64 {
+            self.fail(ProblemKind.Truncated, "a value is longer than what is left of the message")
+            return 0
+        }
+        return n as usize
+    }
+
+    fn fixed(self, size: usize) -> u64 {
+        if self.failed { return 0 }
+        if self.end - self.at < size {
+            self.fail(ProblemKind.Truncated, "the input ends inside a number")
+            return 0
+        }
+        local v: u64 = 0
+        for i in 0..size { v = v | self.data[self.at + i] as u64 << (8 * i as u64) }
+        self.at += size
+        return v
+    }
+
+    /// Reads the next key; false at the end of the message.
+    fn next(self) -> bool {
+        if self.failed || self.at >= self.end { return false }
+        local key = self.varint()
+        if self.failed { return false }
+        local number = self.number as u64 + (key >> 3)
+        if key >> 3 == 0 || key >> 3 > MAX_FIELD || number > MAX_FIELD || (key & 7) == 7 {
+            self.fail(ProblemKind.Malformed, "a key is not valid")
+            return false
+        }
+        self.number = number as u32
+        self.wire = (key & 7) as u32 as Wire
+        return true
+    }
+
+    fn accept(self, shape: Shape) -> bool {
+        if self.failed { return false }
+        if self.wire as u32 == shape as u32 || self.wire == Wire.Zero || (self.wire == Wire.One && shape == Shape.Varint) { return true }
+        self.fail(ProblemKind.WrongType, "the value is of another type than the field")
+        return false
+    }
+
+    /// The varint of the current value.
+    fn number64(self) -> u64 {
+        if self.wire == Wire.Zero { return 0 }
+        if self.wire == Wire.One { return 1 }
+        return self.varint()
+    }
+
+    fn outOfRange(self) { self.fail(ProblemKind.OutOfRange, "the number does not fit the type of the field") }
+
+    fn int(self, bits: u32, o: u32) -> i64 {
+        local v: i64 = 0
+        if (o & FIXED) == 0 {
+            v = unzigzag(self.number64())
+        } else if self.wire != Wire.Zero {
+            v = bits == 64 ? self.fixed(8) as i64 : self.fixed(4) as u32 as i32 as i64
+        }
+        if fitsInt(v, bits) { return v }
+        self.outOfRange()
+        return 0
+    }
+
+    fn uint(self, bits: u32, o: u32) -> u64 {
+        local v: u64 = 0
+        if (o & FIXED) == 0 {
+            v = self.number64()
+        } else if self.wire != Wire.Zero {
+            v = self.fixed(bits == 64 ? 8 : 4)
+        }
+        if fitsUint(v, bits) { return v }
+        self.outOfRange()
+        return 0
+    }
+
+    fn enumNumber(self) -> i32 { return self.int(32, 0) as i32 }
+
+    fn flag(self) -> bool {
+        local v = self.number64()
+        if v > 1 { self.outOfRange() }
+        return v == 1
+    }
+
+    fn fixed4(self) -> u32 { return self.wire == Wire.Zero ? 0 as u32 : self.fixed(4) as u32 }
+
+    fn fixed8(self) -> u64 { return self.wire == Wire.Zero ? 0 as u64 : self.fixed(8) }
+
+    /// Replaces `s` with the bytes of the value, which must be UTF-8 when `text` is set.
+    fn block(self, s: *String, text: bool) {
+        s.clear()
+        if self.wire == Wire.Zero { return }
+        local n = self.length()
+        if self.failed || n == 0 { return }
+        if text && !utf8Valid(&self.data[self.at], n) {
+            self.fail(ProblemKind.BadText, "the text is not valid UTF-8")
+            return
+        }
+        s.append(fromParts(&self.data[self.at], n))
+        self.at += n
+    }
+
+    fn open(self) -> ReadFrame {
+        local f = ReadFrame { end: self.end, outerEnd: self.end, number: self.number, wire: self.wire }
+        self.depth++
+        if self.depth > self.limits.depth { self.fail(ProblemKind.LimitExceeded, "there are too many messages inside each other") }
+        local n = self.wire == Wire.Zero ? 0 as usize : self.length()
+        self.end = self.at + n
+        self.number = 0
+        return f
+    }
+
+    fn close(self, f: *ReadFrame) {
+        self.end = f.end
+        self.number = f.number
+        self.depth--
+    }
+
+    fn list(self, shape: Shape) -> ReadFrame {
+        local f = ReadFrame { end: self.at, outerEnd: self.end, number: self.number, wire: shape as u32 as Wire }
+        if self.failed || self.wire == Wire.Zero { return f }
+        if self.wire != Wire.List {
+            self.fail(ProblemKind.WrongType, "the value is not a list")
+            return f
+        }
+        local n = self.length()
+        if self.failed { return f }
+        if n == 0 || self.data[self.at] as u32 != shape as u32 {
+            self.fail(ProblemKind.WrongType, "the elements are of another type than the field")
+            return f
+        }
+        f.end = self.at + n
+        self.at++
+        self.end = f.end
+        return f
+    }
+
+    /// Goes to the next element; false behind the last one.
+    fn item(self, f: *ReadFrame) -> bool {
+        if self.failed || self.at >= f.end {
+            self.end = f.outerEnd
+            return false
+        }
+        self.items++
+        if self.items > self.limits.items {
+            self.fail(ProblemKind.LimitExceeded, "there are too many elements")
+            return false
+        }
+        self.wire = f.wire
+        return true
+    }
+
+    /// Goes over the value of the current field.
+    fn skip(self) {
+        if self.wire == Wire.Varint { self.varint() }
+        if self.wire == Wire.Fixed4 { self.fixed(4) }
+        if self.wire == Wire.Fixed8 { self.fixed(8) }
+        if self.wire == Wire.Block || self.wire == Wire.List {
+            local n = self.length()
+            self.at += n
+        }
+    }
+
+    /// Goes over the value of the current field and keeps it in `u`.
+    fn keep(self, u: *Unknown) {
+        local start = self.at
+        self.skip()
+        if self.failed { return }
+        local raw = String(1, self.wire as u32 as u8)
+        if self.at > start { raw.append(fromParts(&self.data[start], self.at - start)) }
+        u.add(FORMAT_ULAK, self.number, raw)
+    }
+
+    /// The message does not have the current field and does not allow others.
+    fn refuse(self) { self.fail(ProblemKind.UnknownField, format("there is no field {}", self.number as u64).asStr()) }
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import hex, unhex, same
+from "std" import Option, Box, boxOf
+from "derive" import ulak
+from "message" import encode, decode, decodeWithin, create
+
+@ulak
+class Point {
+    @field(1) x: i32
+    @field(2) y: i32
+    @field(4) name: Option<String>
+}
+
+@ulak
+class All {
+    @field(1) a: i8
+    @field(2) b: u16
+    @field(3) c: bool
+    @field(4) d: f32
+    @field(5) e: f64
+    @field(6, fixed) f: u32
+    @field(7, bytes) g: String
+    @field(8) h: Vec<i32>
+    @field(9) i: Vec<String>
+    @field(10) j: Point
+    @field(11) k: Vec<Point>
+    @field(12) l: Vec<f64>
+}
+
+@ulak
+enum Reach {
+    None
+    Mail(String)
+    Phone(u64)
+    At(Point)
+}
+
+@ulak
+class OldUser {
+    @field(2) name: String
+    @unknown rest: Unknown
+}
+
+@ulak
+class NewUser {
+    @field(1) id: u64
+    @field(2) name: String
+    @oneof(3, 5, 6) reach: Reach
+    @field(4, value = 18) age: i32
+    @field(9) tags: Vec<String>
+}
+
+@ulak(unknown = error)
+class Strict {
+    @field(2) name: String
+}
+
+@ulak
+class Tree {
+    @field(1) children: Vec<Tree>
+}
+
+@ulak
+class Node {
+    @field(1) value: i32
+    @field(2) next: Option<Box<Node>>
+}
+
+fn shows(bytes: String, want: str) { same(hex(&bytes).asStr(), hex(&unhex(want)).asStr()) }
+
+@test fn golden() {
+    local p = Point()
+    shows(encode(&p), "c1")
+    p.x = 1
+    p.y = -3
+    p.name = Option.Some(String("ab"))
+    shows(encode(&p), "c1 0802 0805 13026162")
+    p.name = Option.Some(String())
+    p.x = -1
+    shows(encode(&p), "c1 0e 0805 15")
+
+    local a = All()
+    shows(encode(&a), "c1")
+    a.a = -128
+    a.b = 300
+    a.c = true
+    a.d = 1.0
+    a.e = -0.0
+    a.f = 7
+    a.g = String("\xff")
+    a.h.push(0)
+    a.h.push(-1)
+    a.i.push(String())
+    a.i.push(String("x"))
+    a.k.push(Point())
+    a.l.push(0.0)
+    shows(encode(&a), "c1 08ff01 08ac02 0e 090000803f 0a0000000000000080 0907000000 0b01ff 0c03 00 00 01 0c04 03 00 0178 14 02 03 00 0c09 02 0000000000000000")
+}
+
+/// A message inside itself goes through a box.
+@test fn boxes() {
+    local n = Node()
+    n.value = 3
+    for i in 0..3 {
+        local outer = Node()
+        outer.value = i
+        outer.next = Option.Some(boxOf(n))
+        n = outer
+    }
+    local bytes = encode(&n)
+    shows(encode(&n), "c1 0804 0b08 0802 0b04 1302 0806")
+    assert!(encode(&decode<Node>(&bytes).unwrap()).equals(&bytes))
+}
+
+/// A length of more than one byte is only known at the end: what is behind it moves.
+@test fn longBlocks() {
+    for n in [1, 126, 127, 128, 129, 16383, 16384, 70000] {
+        local u = NewUser()
+        u.age = 18
+        for i in 0..3 { u.tags.push(String(*n as usize, b'a' + i as u8)) }
+        local p = Point()
+        p.name = Option.Some(String(*n as usize, b'z'))
+        u.reach = Reach.At(p)
+        local bytes = encode(&u)
+        local v = decode<NewUser>(&bytes).unwrap()
+        assert!(v.tags.get(2).equals(u.tags.get(2)))
+        assert!(encode(&v).equals(&bytes))
+    }
+}
+
+fn fails<X>(probe: *X, input: str, kind: ProblemKind, text: str) {
+    local p = decode<X>(&unhex(input)).unwrapErr()
+    assert!(p.kind == kind)
+    same(p.text().asStr(), text)
+}
+
+@test fn hostile() {
+    local all = nil as *All
+    fails(all, "", ProblemKind.Truncated, "the input is empty")
+    fails(all, "c2", ProblemKind.BadVersion, "the input is not a message of the Ulak format, version 1")
+    fails(all, "c1 08", ProblemKind.Truncated, "a: the input ends inside a number")
+    fails(all, "c1 08 8000", ProblemKind.Malformed, "a: a number is longer than it needs to be")
+    fails(all, "c1 08 ffffffffffffffffff02", ProblemKind.Malformed, "a: a number is longer than it needs to be")
+    fails(all, "c1 08 8002", ProblemKind.OutOfRange, "a: the number does not fit the type of the field")
+    fails(all, "c1 10 808004", ProblemKind.OutOfRange, "b: the number does not fit the type of the field")
+    fails(all, "c1 18 02", ProblemKind.OutOfRange, "c: the number does not fit the type of the field")
+    fails(all, "c1 0b 00", ProblemKind.WrongType, "a: the value is of another type than the field")
+    fails(all, "c1 00", ProblemKind.Malformed, "a key is not valid")
+    fails(all, "c1 0f", ProblemKind.Malformed, "a key is not valid")
+    fails(all, "c1 f8ffffffffffffffff01", ProblemKind.Malformed, "a key is not valid")
+    fails(all, "c1 3b 05 01", ProblemKind.Truncated, "g: a value is longer than what is left of the message")
+    fails(all, "c1 3b ffffffffffffffffff01", ProblemKind.Truncated, "g: a value is longer than what is left of the message")
+    fails(all, "c1 44 00", ProblemKind.WrongType, "h: the elements are of another type than the field")
+    fails(all, "c1 44 02 0100", ProblemKind.WrongType, "h: the elements are of another type than the field")
+    fails(all, "c1 4c 04 03 0141 80", ProblemKind.Truncated, "i[1]: the input ends inside a number")
+    fails(all, "c1 4c 03 03 01ff", ProblemKind.BadText, "i[0]: the text is not valid UTF-8")
+    fails(all, "c1 5c 05 03 03 23 05 61", ProblemKind.Truncated, "k[0].name: a value is longer than what is left of the message")
+    fails(nil as *Strict, "c1 0e", ProblemKind.UnknownField, "there is no field 1")
+}
+
+@test fn limits() {
+    // 60 trees inside each other: a list with one element each.
+    local bytes = String()
+    for i in 0..60 {
+        local outer = unhex("0c")
+        outer.push(bytes.length() as u8 + 2)
+        outer.push(3)
+        outer.push(bytes.length() as u8)
+        if bytes.length() > 120 { break }
+        outer.append(&bytes)
+        bytes = outer
+    }
+    local input = unhex("c1")
+    input.append(&bytes)
+    assert!(decode<Tree>(&input).isOk())
+    local l = defaultLimits()
+    l.depth = 10
+    assert!(decodeWithin<Tree>(&input, &l).unwrapErr().kind == ProblemKind.LimitExceeded)
+    l = defaultLimits()
+    l.items = 5
+    assert!(decodeWithin<Tree>(&input, &l).unwrapErr().kind == ProblemKind.LimitExceeded)
+    l.size = 5
+    assert!(decodeWithin<Tree>(&input, &l).unwrapErr().kind == ProblemKind.LimitExceeded)
+}
+
+@test fn versions() {
+    local n = create<NewUser>()
+    assert!(n.age == 18)
+    n.id = 7
+    n.name = String("ada")
+    n.age = 0
+    n.reach = Reach.Phone(112)
+    n.tags.push(String("x"))
+    local bytes = encode(&n)
+
+    // An older program changes the name and keeps what it does not know.
+    local old = decode<OldUser>(&bytes).unwrap()
+    same(old.name.asStr(), "ada")
+    assert!(old.rest.length() == 4)
+    assert!(encode(&old).equals(&bytes))
+    old.name = String("bob")
+    local back = decode<NewUser>(&encode(&old)).unwrap()
+    same(back.name.asStr(), "bob")
+    assert!(back.id == 7)
+    assert!(back.age == 0)
+    local phone: u64 = 0
+    switch back.reach {
+        case Reach.Phone(p) { phone = p }
+        default { }
+    }
+    assert!(phone == 112)
+
+    // A newer program reads an older message: what is not there has its default.
+    local first = decode<NewUser>(&unhex("c1 13 01 61")).unwrap()
+    assert!(first.age == 18)
+    assert!(decode<Strict>(&bytes).isErr())
+}
+#endif

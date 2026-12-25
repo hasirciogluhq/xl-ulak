@@ -1,0 +1,62 @@
+// What went wrong in a decode, a check or a definition.
+from "std" import String, format
+
+export enum ProblemKind: i32 {
+    /// The input ends inside a value.
+    Truncated = 1
+    /// The first byte is not the marker of a version this library reads.
+    BadVersion
+    /// A key, a length or a number that the format does not allow.
+    Malformed
+    /// The value on the wire is of another kind than the field.
+    WrongType
+    /// A number that does not fit the type of the field.
+    OutOfRange
+    /// Text that is not valid UTF-8.
+    BadText
+    /// More levels of messages, more bytes or more elements than `Limits` allows.
+    LimitExceeded
+    /// A field the message does not have, with `unknown = error`.
+    UnknownField
+    /// A value that breaks `min`, `max` or `pattern`.
+    Invalid
+    /// A definition that contradicts itself: a number used twice, a type nobody defined.
+    BadDefinition
+}
+
+/// `kind`, the field it is about (`address.zip`, `tags[3]`; empty for the whole message) and what is wrong.
+export class Problem {
+    kind: ProblemKind
+    path: String
+    message: String
+    /// The place in the input, for a decode.
+    offset: usize
+
+    fn init(self, kind: ProblemKind, message: str) {
+        self.kind = kind
+        self.path = String()
+        self.message = String(message)
+        self.offset = 0
+    }
+
+    fn clone(self) -> Problem {
+        local p = Problem(self.kind, self.message.asStr())
+        p.path = self.path.clone()
+        p.offset = self.offset
+        return p
+    }
+
+    /// `address.zip: must match ^[0-9]{5}$`
+    fn text(self) -> String {
+        if self.path.length() == 0 { return self.message.clone() }
+        return format("{}: {}", self.path.asStr(), self.message.asStr())
+    }
+
+    /// Puts `name` in front of the path: called from the inner message to the outer one.
+    fn within(self, name: str) {
+        local path = String(name)
+        if self.path.length() > 0 && self.path.at(0) != b'[' { path.push(b'.') }
+        path.append(&self.path)
+        self.path = path
+    }
+}
