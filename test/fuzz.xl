@@ -5,7 +5,7 @@
 from "std" import String, Vec, Option, Result, format, print
 from "std/str" import fromC
 from "std/str/num" import toU64
-from "hex" import hex
+from "../src/testing" import hex
 from "github.com/hasirciogluhq/xl-ulak" import ulak, encode, decode, create, modelOf, Unknown, Problem, Catalog, Record, encodeRecord, decodeRecord
 
 @ulak(package = "fuzz")

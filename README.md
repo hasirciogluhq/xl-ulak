@@ -191,16 +191,16 @@ Add a field with a new number, or remove one and put its number into `reserved`.
 ## Development
 
 ```bash
-test/run.sh <xlc> <stdlib dir>   # what CI runs: tests, examples, a short round of the fuzzer
+test/run.sh <xlc> <stdlib dir>   # what CI runs: the tests in src, examples, a short round of the fuzzer
 ```
 
 | | |
 |---|---|
-| `derive.xl` | `@ulak` |
-| `types.xl`, `codec.xl` | the types a field can have, and how each goes through a format |
-| `writer.xl`, `reader.xl`, `buffer.xl` | the Ulak format |
-| `check.xl`, `problem.xl`, `unknown.xl` | rules, errors, unknown fields |
-| `model.xl`, `record.xl`, `message.xl` | definitions; records; `encode` and `decode` |
+| `src/derive.xl` | `@ulak` |
+| `src/types.xl`, `src/codec.xl` | the types a field can have, and how each goes through a format |
+| `src/writer.xl`, `src/reader.xl`, `src/buffer.xl` | the Ulak format |
+| `src/check.xl`, `src/problem.xl`, `src/unknown.xl` | rules, errors, unknown fields |
+| `src/model.xl`, `src/record.xl`, `src/message.xl` | definitions; records; `encode` and `decode` |
 
 CI runs the tests on Linux (x86-64, arm64) and Windows x86-64 with the newest `xlc` and stdlib releases. The macOS build is only
 type-checked for now.

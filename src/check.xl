@@ -199,3 +199,52 @@ fn checkPattern<T>(c: *Checker, p: *Vec<T>, pattern: str) {
         }
     }
 }
+
+#if test
+from "std/testing" import assert
+from "testing" import same
+from "derive" import ulak
+from "message" import create, check, encode, decode
+
+@ulak
+class Rules {
+    @field(1, min = -5, max = 5) small: i32
+    @field(2, name = "user_name", min = 1, max = 3) name: String
+    @field(3, min = "0.5") share: f64
+    @field(4, pattern = "^[a-z]+$") tags: Vec<String>
+    @field(5, value = "a \"b\"") quoted: String
+    @field(6, value = "true") on: bool
+    @field(7, max = 10) big: Option<u64>
+}
+
+fn rule(r: *Rules, want: str) {
+    local p = check(r)
+    same(p.isSome() ? p.unwrap().text().asStr() : "", want)
+}
+
+@test fn rules() {
+    local r = create<Rules>()
+    same(r.quoted.asStr(), "a \"b\"")
+    assert!(r.on)
+    rule(&r, "user_name: must be at least 1 characters")
+    r.name = String("\xc3\xa7\xc3\xa7\xc3\xa7")
+    rule(&r, "share: must be at least 0.5")
+    r.share = 0.5
+    rule(&r, "")
+    r.small = 6
+    rule(&r, "small: must be at most 5")
+    r.small = -6
+    rule(&r, "small: must be at least -5")
+    r.small = 0
+    r.tags.push(String("a"))
+    r.tags.push(String("B"))
+    rule(&r, "tags[1]: must match ^[a-z]+$")
+    r.tags.pop()
+    r.big = Option.Some(0xffffffffffffffff as u64)
+    rule(&r, "big: must be at most 10")
+    r.big = Option.Some(10 as u64)
+    rule(&r, "")
+    r.name = String("abcd")
+    assert!(decode<Rules>(&encode(&r)).isErr())
+}
+#endif

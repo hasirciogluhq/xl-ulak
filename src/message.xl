@@ -1,0 +1,149 @@
+// Encode and decode of a struct or class with `@ulak`, in the Ulak format.
+from "std" import String, Option, Result
+from "codec" import ulakFresh
+from "types" import UlakMessage
+from "problem" import Problem
+from "check" import Checker
+from "model" import Catalog
+from "writer" import UlakWriter
+from "reader" import UlakReader, Limits, defaultLimits
+
+/// The bytes of `v` in the Ulak format. They are not checked against the rules of the message: that is `check`.
+export fn encode<T: UlakMessage>(v: *T) -> String {
+    local w = UlakWriter()
+    v.ulakWrite(&w)
+    w.finish()
+    return w.out.clone()
+}
+
+/// Reads a message and checks its rules.
+export fn decode<T: UlakMessage>(input: *String) -> Result<T, Problem> {
+    local limits = defaultLimits()
+    return decodeWithin<T>(input, &limits)
+}
+
+/// The same with limits of your own.
+export fn decodeWithin<T: UlakMessage>(input: *String, limits: *Limits) -> Result<T, Problem> {
+    local v = ulakFresh(nil as *T)
+    local r = UlakReader(input, limits)
+    v.ulakRead(&r)
+    if r.failed { return Result.Err(r.problem.clone()) }
+    switch check(&v) {
+        case Option.Some(p) { return Result.Err(p) }
+        case Option.None { return Result.Ok(v) }
+    }
+}
+
+/// The first rule `v` breaks: `min`, `max`, `pattern`, or text that is not UTF-8.
+export fn check<T: UlakMessage>(v: *T) -> Option<Problem> {
+    local c = Checker()
+    v.ulakCheck(&c)
+    if c.failed { return Option.Some(c.problem.clone()) }
+    return Option.None
+}
+
+/// A new `T` with the defaults of its fields.
+export fn create<T: UlakMessage>() -> T { return ulakFresh(nil as *T) }
+
+/// The definition of `T` and of every type in its fields.
+export fn modelOf<T: UlakMessage>() -> Catalog {
+    local c = Catalog()
+    (nil as *T).ulakDescribe(&c)
+    return c
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import same
+from "std" import Vec
+from "derive" import ulak
+from "unknown" import Unknown
+
+@ulak(package = "app.v1")
+enum Color: i32 {
+    Unset = 0
+    Red = 1
+    Blue = 7
+}
+
+@ulak(package = "app.v1")
+class Address {
+    @field(1) street: String
+    @field(2, pattern = "^[0-9]{5}$") zip: String
+}
+
+@ulak
+enum Contact {
+    None
+    Email(String)
+    Phone(u64)
+    Office(Address)
+}
+
+@ulak(name = "Person", package = "app.v1", reserved = "12, 20-29")
+class User {
+    @field(1) id: u64
+    @field(2, name = "e_mail", max = 64) email: String
+    @field(4, value = 18, min = 0, max = 150) age: i32
+    @field(5) tags: Vec<String>
+    @field(6) address: Option<Address>
+    @field(7) color: Color
+    @field(8) friends: Vec<User>
+    @field(9) score: f64
+    @field(10) nick: Option<String>
+    @field(11) colors: Vec<Color>
+    @oneof(3, 13, 14) contact: Contact
+    @field(15) flags: Vec<bool>
+    @field(16, fixed) hash: u64
+    @field(17, bytes) blob: String
+    @skip cache: u64
+    @unknown rest: Unknown
+}
+
+@ulak
+struct Point {
+    @field(1) x: i32
+    @field(2) y: i32
+}
+
+fn sample() -> User {
+    local u = create<User>()
+    u.id = 300
+    u.email = String("ada@example.com")
+    u.tags.push(String("a"))
+    u.tags.push(String(""))
+    local a = Address()
+    a.zip = String("34000")
+    u.address = Option.Some(a)
+    u.color = Color.Blue
+    local f = create<User>()
+    f.id = 1
+    u.friends.push(f)
+    u.score = -0.5
+    u.nick = Option.Some(String(""))
+    u.colors.push(Color.Red)
+    u.contact = Contact.Phone(905551112233)
+    u.flags.push(true)
+    u.flags.push(false)
+    u.hash = 0xdeadbeefcafe
+    u.blob = String("\xff\x00\x01")
+    return u
+}
+
+@test fn everyField() {
+    local u = sample()
+    local bytes = encode(&u)
+    local v = decode<User>(&bytes).unwrap()
+    assert!(v.id == 300)
+    same(v.email.asStr(), "ada@example.com")
+    assert!(v.age == 18)
+    assert!(v.tags.length() == 2)
+    assert!(v.color as i32 == 7)
+    assert!(v.friends.length() == 1)
+    assert!(v.friends.get(0).age == 18)
+    assert!(v.score == -0.5)
+    assert!(v.nick.isSome())
+    assert!(v.hash == 0xdeadbeefcafe)
+    assert!(encode(&v).equals(&bytes))
+}
+#endif

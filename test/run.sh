@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds and runs test/*.test.xl and a short round of the fuzzer, compares what examples/*.xl print with test/<name>.out, and
+# Runs the `@test` functions of src and a short round of the fuzzer, compares what examples/*.xl print with test/<name>.out, and
 # checks that every program in test/refused is refused with the text of its first line.
 #   test/run.sh [xlc] [stdlib dir]        (defaults: $XLC, else `xlc` on PATH; $XLANG_STD)
 set -u
@@ -13,9 +13,11 @@ trap 'rm -rf "$work"' EXIT
 exe=; case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=.exe ;; esac
 pass=0; fail=0
 # The package is imported by its name, as a program does: what `@ulak` writes names it too.
-build() { "$xlc" "$1" -M "std=$std" --import std -DfeatureDefaultAllocator=true -M "github.com/hasirciogluhq/xl-ulak=$root" -o "$2"; }
+build() { "$xlc" "$1" -M "std=$std" --import std -DfeatureDefaultAllocator=true -M "github.com/hasirciogluhq/xl-ulak=$root/src" "${@:3}" -o "$2"; }
 
-for src in "$root"/test/*.test.xl "$root"/test/fuzz.xl "$root"/examples/*.xl; do
+if build "$root/src/index.xl" "$work/unit$exe" --test && "$work/unit$exe"; then pass=$((pass + 1)); else echo "FAIL [unit]"; fail=$((fail + 1)); fi
+
+for src in "$root"/test/fuzz.xl "$root"/examples/*.xl; do
   name=$(basename "$src" .xl)
   if ! build "$src" "$work/$name$exe" 2>"$work/$name.err"; then
     echo "FAIL [$name] build"; cat "$work/$name.err"; fail=$((fail + 1)); continue

@@ -1,5 +1,6 @@
 [package]
-name = "xl-ulak"
+name = "github.com/hasirciogluhq/xl-ulak"
 description = "Typed messages between programs: attributes or a builder, a small binary format, checked input"
+root = "src"
 
 [dependencies]

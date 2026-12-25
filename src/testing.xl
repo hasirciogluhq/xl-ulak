@@ -1,8 +1,9 @@
-// Bytes as hexadecimal text and back, to write them down in the tests.
-from "std" import String
+// What the tests in the modules share. No program that uses the package reaches it.
+from "std" import String, format
 
 const DIGITS = "0123456789abcdef"
 
+/// Bytes as hexadecimal text, to write them down in a test.
 export fn hex(s: *String) -> String {
     local out = String()
     for i in 0..s.length() {
@@ -27,4 +28,9 @@ export fn unhex(s: str) -> String {
         high = -1
     }
     return out
+}
+
+/// `assert!` for texts, which says both when they differ.
+export fn same(got: str, want: str) {
+    if got != want { panic(format("got  {}\nwant {}", got, want).cstr()) }
 }
