@@ -1,0 +1,560 @@
+// `@ulak`: a struct or class as a message, an enum as the type of a field, an enum with payloads as a oneof.
+//
+//   @ulak(package = "app.v1", reserved = "3, 8-10")
+//   class User {
+//       @field(1) id: u64
+//       @field(2, name = "e_mail", max = 64) email: String
+//       @field(4, value = 18) age: i32
+//       @field(5) tags: Vec<String>
+//       @field(6) address: Option<Address>
+//       @skip cache: u64
+//       @unknown rest: Unknown
+//   }
+//
+// It writes an `impl` with one method for each thing that goes over the fields: write, read, check, and the calls of the
+// builder that describe the message. The methods are generic over the format, so nothing is looked up at run time. A mistake
+// in the options is a panic here, which the compiler reports at the attribute.
+//
+// The receiver of a generic method is written `self: *S`: xlc rc.19 looks for a type that is named in the signature in the
+// module of the caller, which does not know it.
+from "std" import String, Vec, Option
+from "std/meta" import Decl, DeclAttr, DeclField, Source, parseDecl
+from "std/str/string" import split
+from "std/str/num" import toI64, toF64
+from "types" import ALWAYS, ZIGZAG, FIXED, BYTES, EXPANDED
+
+/// How a program imports this package: the generated code names the interfaces it implements.
+const PACKAGE = "github.com/hasirciogluhq/xl-ulak"
+
+/// One number of a message: a field, or a member of the oneof in the field `f`.
+struct Slot {
+    number: i64
+    /// The index of the field in the declaration.
+    field: usize
+    /// The member of the oneof, -1 for a field of its own.
+    member: i64
+}
+
+fn stop(where: *String, message: String) -> never { panic(fill("@ulak: {}: {}", where.asStr(), message.asStr()).cstr()) }
+
+fn attrOf(attrs: *Vec<DeclAttr>, name: str) -> *DeclAttr {
+    for a in *attrs {
+        if a.name.equals(name) { return a }
+    }
+    return nil
+}
+
+/// The value of `key=value` among the arguments; None without one.
+fn option(a: *DeclAttr, key: str) -> Option<String> {
+    for w in a.args {
+        if w.startsWith(key) && w.length() > key.len && w.at(key.len) == b'=' {
+            return Option.Some(w.slice(key.len + 1, w.length() - key.len - 1))
+        }
+    }
+    return Option.None
+}
+
+fn optionOr(a: *DeclAttr, key: str, fallback: str) -> String { return option(a, key).unwrapOr(String(fallback)) }
+
+fn word(a: *DeclAttr, name: str) -> bool {
+    for w in a.args {
+        if w.equals(name) { return true }
+    }
+    return false
+}
+
+fn oneOf(s: *String, words: str) -> bool {
+    for w in split(words, " ") {
+        if s.equals(w) { return true }
+    }
+    return false
+}
+
+fn putPart(out: *String, s: str) { out.append(s) }
+fn putPart(out: *String, n: i32) { putPart(out, n as i64) }
+fn putPart(out: *String, n: u32) { putPart(out, n as i64) }
+fn putPart(out: *String, n: u64) { putPart(out, n as i64) }
+
+fn putPart(out: *String, n: i64) {
+    if n < 0 { out.push(b'-') }
+    if n <= -10 || n >= 10 { putPart(out, n < 0 ? 0 - n / 10 : n / 10) }
+    out.push(b'0' + (n < 0 ? 0 - n % 10 : n % 10) as u8)
+}
+
+/// `format` for the compile-time interpreter, which does not run the interface calls of the one in std: `{}` is the next
+/// part, `{{` and `}}` are braces.
+fn fill(template: str, ..parts) -> String {
+    local out = String()
+    local at: usize = 0
+    for p in parts {
+        at = literal(&out, template, at)
+        putPart(&out, p)
+    }
+    literal(&out, template, at)
+    return out
+}
+
+/// Copies up to the next `{}` and returns the place behind it.
+fn literal(out: *String, template: str, start: usize) -> usize {
+    local i = start
+    while i < template.len {
+        local c = template[i]
+        if i + 1 < template.len && (c == b'{' || c == b'}') {
+            if c == b'{' && template[i + 1] == b'}' { return i + 2 }
+            if template[i + 1] == c { i++ }
+        }
+        out.push(c)
+        i++
+    }
+    return i
+}
+
+/// Every argument is one of the words, or has one of the keys.
+fn onlyKnown(where: *String, a: *DeclAttr, first: usize, words: str, keys: str) {
+    for w, i in a.args {
+        if i < first { continue }
+        local eq = w.find("=")
+        local key = eq < 0 ? w.clone() : w.slice(0, eq as usize)
+        if eq < 0 ? oneOf(&key, words) : oneOf(&key, keys) { continue }
+        if key.equals("optional") { stop(where, String("write the type as Option<T> for a value that may be missing")) }
+        stop(where, fill("there is no option `{}`", key.asStr()))
+    }
+}
+
+fn numberOf(where: *String, text: *String) -> i64 {
+    local n: i64 = 0
+    if !toI64(text, &n) || n < 1 || n > 536870911 || (n >= 19000 && n <= 19999) {
+        stop(where, fill("`{}` is no field number: it must be from 1 to 536870911 and not from 19000 to 19999", text.asStr()))
+    }
+    return n
+}
+
+/// `"3, 8-10"` as pairs of numbers.
+fn spans(where: *String, text: *String) -> Vec<(i64, i64)> {
+    local out = Vec<(i64, i64)>()
+    for part in text.split(",") {
+        local one = part.trim()
+        if one.length() == 0 { continue }
+        local dash = one.find("-")
+        local low = dash < 0 ? one.clone() : one.slice(0, dash as usize).trim()
+        local high = dash < 0 ? one.clone() : one.slice(dash as usize + 1, one.length() - dash as usize - 1).trim()
+        out.push((numberOf(where, &low), numberOf(where, &high)))
+    }
+    return out
+}
+
+fn isNumber(ty: *String) -> bool {
+    return oneOf(ty, "i8 i16 i32 i64 u8 u16 u32 u64 f32 f64")
+}
+
+fn flagsOf(where: *String, a: *DeclAttr, ty: *String) -> u32 {
+    local o: u32 = 0
+    if word(a, "bytes") { o = o | BYTES }
+    if word(a, "fixed") { o = o | FIXED }
+    if word(a, "zigzag") { o = o | ZIGZAG }
+    if word(a, "expanded") { o = o | EXPANDED }
+    if fallbackOf(a).isSome() { o = o | ALWAYS }
+    if (o & FIXED) != 0 && (o & ZIGZAG) != 0 { stop(where, String("a number is `fixed` or `zigzag`, not both")) }
+    if (o & BYTES) != 0 && isNumber(ty) { stop(where, String("only a String is `bytes`")) }
+    return o
+}
+
+/// `default` is a keyword that xlc rc.19 does not take as the name of an argument, so `value` says the same.
+fn fallbackOf(a: *DeclAttr) -> Option<String> {
+    local v = option(a, "value")
+    if v.isSome() { return v }
+    return option(a, "default")
+}
+
+fn quote(s: *String) -> String {
+    local q = Source()
+    q.quoted(s)
+    return q.text.clone()
+}
+
+/// The arguments `ends, min, max, realMin, realMax` of `Checker.range`, empty when the field has neither.
+fn rangeOf(where: *String, a: *DeclAttr) -> String {
+    local ends = 0
+    local whole = String()
+    local real = String()
+    for key, i in ["min", "max"] {
+        local text = optionOr(a, *key, "")
+        local n: i64 = 0
+        local f: f64 = 0.0
+        if text.length() == 0 {
+            whole.append(", 0 as i64")
+            real.append(", 0.0")
+            continue
+        }
+        ends = ends | (i == 0 ? 1 : 2)
+        if !toF64(&text, &f) { stop(where, fill("`{} = {}` is not a number", *key, text.asStr())) }
+        if !toI64(&text, &n) { n = f as i64 }
+        whole.append(fill(", {} as i64", n))
+        real.append(", ")
+        real.append(&text)
+        if !text.contains(".") && !text.contains("e") { real.append(".0") }
+    }
+    if ends == 0 { return String() }
+    return fill("{} as u32{}{}", ends, whole.asStr(), real.asStr())
+}
+
+/// The statements that set a field to its default.
+fn assignDefault(out: *Source, where: *String, f: *DeclField, text: *String) {
+    local name = f.name.asStr()
+    if f.ty.startsWith("Vec") || f.ty.startsWith("Option") { stop(where, String("only a plain field has a default")) }
+    if f.ty.equals("String") {
+        out.line(fill("self.{}.clear()", name).asStr())
+        out.line(fill("self.{}.append({})", name, quote(text).asStr()).asStr())
+        return
+    }
+    if isNumber(&f.ty) || f.ty.equals("bool") {
+        local real = f.ty.startsWith("f") && !text.contains(".") && !text.contains("e")
+        out.line(fill("self.{} = {}{}", name, text.asStr(), real ? ".0" : "").asStr())
+        return
+    }
+    out.line(fill("self.{} = {}.{}", name, f.ty.asStr(), text.asStr()).asStr())
+}
+
+/// `Email` as the name of a field: `email`.
+fn lowerFirst(s: *String) -> String {
+    local out = s.slice(0, 1).toLowerAscii()
+    out.append(s.slice(1, s.length() - 1))
+    return out
+}
+
+fn fullName(d: *Decl, a: *DeclAttr) -> String {
+    local name = optionOr(a, "name", d.name.asStr())
+    local package = optionOr(a, "package", "")
+    if package.length() == 0 { return name }
+    return fill("{}.{}", package.asStr(), name.asStr())
+}
+
+/// `from PACKAGE import I as ulakIUser`, and the name after `as`.
+fn importAs(out: *Source, d: *Decl, name: str) -> String {
+    local alias = fill("ulak{}{}", name, d.name.asStr())
+    out.line(fill("from \"{}\" import {} as {}", PACKAGE, name, alias.asStr()).asStr())
+    return alias
+}
+
+@attribute export fn ulak(decl: str, options: []str) -> str {
+    local d = parseDecl(decl)
+    local out = Source()
+    if d.generics.length() > 0 { stop(&d.name, String("a message has no type parameters")) }
+    if d.kind.equals("enum") {
+        local payload = false
+        for m in d.members { payload = payload || m.values.length() > 0 }
+        if payload { writeOneof(&out, &d) } else { writeEnum(&out, &d) }
+    } else if d.kind.equals("struct") || d.kind.equals("class") {
+        writeMessage(&out, &d)
+    } else {
+        stop(&d.name, String("only a struct, a class or an enum can be a message"))
+    }
+    return out.finish()
+}
+
+fn writeEnum(out: *Source, d: *Decl) {
+    local a = attrOf(&d.attrs, "ulak")
+    onlyKnown(&d.name, a, 0, "", "name package")
+    local face = importAs(out, d, "UlakEnum")
+    local ty = d.name.asStr()
+    out.open(fill("impl {} for {} {{", face.asStr(), ty).asStr())
+    out.line(fill("fn ulakName(self) -> str {{ return {} }}", quote(&fullName(d, a)).asStr()).asStr())
+    out.line("fn ulakNumber(self) -> i32 { return *self as i32 }")
+    out.line(fill("fn ulakSetNumber(self, v: i32) {{ *self = v as {} }}", ty).asStr())
+    out.open("fn ulakMember(self, i: usize) -> str {")
+    for m, i in d.members { out.line(fill("if i == {} {{ return {} }}", i as u64, quote(&m.name).asStr()).asStr()) }
+    out.line("return \"\"")
+    out.close()
+    out.open("fn ulakMemberNumber(self, i: usize) -> i32 {")
+    for m, i in d.members { out.line(fill("if i == {} {{ return {}.{} as i32 }}", i as u64, ty, m.name.asStr()).asStr()) }
+    out.line("return 0")
+    out.close()
+    out.close()
+}
+
+/// The flags of a member of a oneof: `@ulak(zigzag = "Delta, Shift")` on the enum names the members an option is for. A value
+/// that is there is always written.
+fn caseFlags(d: *Decl, a: *DeclAttr, name: *String) -> u32 {
+    local o = ALWAYS
+    for key, i in ["bytes", "fixed", "zigzag"] {
+        for one in optionOr(a, *key, "").split(",") {
+            if one.trim().equals(name) { o = o | (i == 0 ? BYTES : i == 1 ? FIXED : ZIGZAG) }
+        }
+    }
+    if (o & FIXED) != 0 && (o & ZIGZAG) != 0 { stop(&d.name, fill("the member {} is `fixed` or `zigzag`, not both", name.asStr())) }
+    return o
+}
+
+/// A oneof: its members get their numbers from `@oneof(5, 6)` on the field that holds it.
+fn writeOneof(out: *Source, d: *Decl) {
+    local a = attrOf(&d.attrs, "ulak")
+    onlyKnown(&d.name, a, 0, "", "bytes fixed zigzag")
+    for key in ["bytes", "fixed", "zigzag"] {
+        for one in optionOr(a, *key, "").split(",") {
+            local known = one.trim().length() == 0
+            for m in d.members { known = known || (m.values.length() > 0 && one.trim().equals(&m.name)) }
+            if !known { stop(&d.name, fill("`{}` names {}, which is no member with a payload", *key, one.trim().asStr())) }
+        }
+    }
+    if d.members.get(0).values.length() > 0 {
+        stop(&d.name, String("the first member is what a new message has: it must have no payload, such as `None`"))
+    }
+    local ty = d.name.asStr()
+    local cases: usize = 0
+    for m in d.members {
+        if m.values.length() > 1 { stop(&d.name, fill("the member {} has more than one payload", m.name.asStr())) }
+        cases += m.values.length()
+    }
+    out.open(fill("impl {} {{", ty).asStr())
+    // The holder calls the method with its number of members in the name, so a wrong `@oneof` does not compile.
+    out.line(fill("fn ulakCases{}(self: *{}) {{ }}", cases as u64, ty).asStr())
+
+    out.open("fn ulakPutCase<S, W>(self: *S, w: *W, i: u32, n: u32) {")
+    out.open("switch *self {")
+    local i: usize = 0
+    for m in d.members {
+        if m.values.length() == 0 { continue }
+        out.open(fill("case {}.{}(v) {{", ty, m.name.asStr()).asStr())
+        out.line(fill("if i == {} {{ w.field(n, &v, {} as u32) }}", i as u64, caseFlags(d, a, &m.name)).asStr())
+        out.close()
+        i++
+    }
+    out.line("default { }")
+    out.close()
+    out.close()
+
+    out.open("fn ulakGetCase<S, R>(self: *S, r: *R, i: u32) {")
+    // A second value for the member that is set goes on in it, which joins two halves of a message.
+    out.open("switch *self {")
+    i = 0
+    for m in d.members {
+        if m.values.length() == 0 { continue }
+        out.open(fill("case {}.{}(v) {{", ty, m.name.asStr()).asStr())
+        out.open(fill("if i == {} {{", i as u64).asStr())
+        out.line(fill("r.field(&v, {} as u32)", caseFlags(d, a, &m.name)).asStr())
+        out.line("return")
+        out.close()
+        out.close()
+        i++
+    }
+    out.line("default { }")
+    out.close()
+    i = 0
+    for m in d.members {
+        if m.values.length() == 0 { continue }
+        out.open(fill("if i == {} {{", i as u64).asStr())
+        out.line(fill("local v = r.fresh(nil as *{})", m.values.get(0).asStr()).asStr())
+        out.line(fill("if r.field(&v, {} as u32) {{ *self = {}.{}(v) }}", caseFlags(d, a, &m.name), ty, m.name.asStr()).asStr())
+        out.close()
+        i++
+    }
+    out.close()
+
+    out.open("fn ulakCheckCases<S, C>(self: *S, c: *C) {")
+    out.open("switch *self {")
+    for m in d.members {
+        if m.values.length() == 0 { continue }
+        out.line(fill("case {}.{}(v) {{ c.field({}, &v, {} as u32) }}", ty, m.name.asStr(), quote(&lowerFirst(&m.name)).asStr(),
+            caseFlags(d, a, &m.name)).asStr())
+    }
+    out.line("default { }")
+    out.close()
+    out.close()
+
+    out.open("fn ulakAddCase<S, M, C>(self: *S, m: *M, c: *C, i: u32, n: u32, group: str) {")
+    i = 0
+    for m in d.members {
+        if m.values.length() == 0 { continue }
+        out.line(fill("if i == {} {{ m.addField(n, {}, c.typeOf(nil as *{}, {} as u32).oneof(group)) }}", i as u64,
+            quote(&lowerFirst(&m.name)).asStr(), m.values.get(0).asStr(), caseFlags(d, a, &m.name)).asStr())
+        i++
+    }
+    out.close()
+
+    out.open(fill("fn ulakCaseName(self: *{}, i: u32) -> str {{", ty).asStr())
+    i = 0
+    for m in d.members {
+        if m.values.length() == 0 { continue }
+        out.line(fill("if i == {} {{ return {} }}", i as u64, quote(&lowerFirst(&m.name)).asStr()).asStr())
+        i++
+    }
+    out.line("return \"\"")
+    out.close()
+    out.close()
+}
+
+fn writeMessage(out: *Source, d: *Decl) {
+    local a = attrOf(&d.attrs, "ulak")
+    onlyKnown(&d.name, a, 0, "", "name package unknown reserved")
+    local ty = d.name.asStr()
+    local gone = spans(&d.name, &optionOr(a, "reserved", ""))
+
+    // The numbers, in order: this is the order the fields are written in.
+    local slots = Vec<Slot>()
+    local rest = String()
+    for f, i in d.fields {
+        local where = fill("{}.{}", ty, f.name.asStr())
+        if f.has("skip") { continue }
+        if f.has("unknown") {
+            if rest.length() > 0 { stop(&where, String("a message has one @unknown field")) }
+            rest = f.name.clone()
+            continue
+        }
+        local one = attrOf(&f.attrs, "field")
+        local many = attrOf(&f.attrs, "oneof")
+        if one == nil && many == nil { stop(&where, String("give it a number with @field(1), or leave it out with @skip")) }
+        if one != nil && many != nil { stop(&where, String("it is a @field or a @oneof, not both")) }
+        local list = one != nil ? one : many
+        if list.args.length() == 0 { stop(&where, String("the first argument is the field number")) }
+        if one != nil {
+            onlyKnown(&where, one, 1, "bytes fixed zigzag expanded map deprecated",
+                "name min max pattern value default")
+        }
+        local count = one != nil ? 1 as usize : many.args.length()
+        for k in 0..count {
+            local n = numberOf(&where, list.args.get(k))
+            for s in slots {
+                if s.number == n { stop(&where, fill("the number {} is taken by {}", n, d.fields.get(s.field).name.asStr())) }
+            }
+            for g in gone {
+                if n >= g.0 && n <= g.1 { stop(&where, fill("the number {} is reserved", n)) }
+            }
+            local at = slots.length()
+            while at > 0 && slots.get(at - 1).number > n { at-- }
+            slots.insert(at, Slot { number: n, field: i, member: one != nil ? -1 : k as i64 })
+        }
+    }
+
+    local rule = optionOr(a, "unknown", rest.length() > 0 ? "keep" : "drop")
+    if !oneOf(&rule, "drop keep error") { stop(&d.name, String("`unknown` is drop, keep or error")) }
+    if rule.equals("keep") && rest.length() == 0 {
+        stop(&d.name, String("`unknown = keep` needs a field to keep them in: @unknown rest: Unknown"))
+    }
+    if !rule.equals("keep") && rest.length() > 0 { stop(&d.name, String("a message with an @unknown field keeps the unknown ones")) }
+
+    local face = importAs(out, d, "UlakMessage")
+    out.open(fill("impl {} for {} {{", face.asStr(), ty).asStr())
+    out.line(fill("fn ulakName(self) -> str {{ return {} }}", quote(&fullName(d, a)).asStr()).asStr())
+    out.close()
+
+    out.open(fill("impl {} {{", ty).asStr())
+    out.line(fill("fn ulakNew(self: *{}) -> {} {{ return {}{} }}", ty, ty, ty, d.kind.equals("struct") ? " { }" : "()").asStr())
+
+    out.open("fn ulakDefaults<S, D>(self: *S, d: *D) {")
+    for f in d.fields {
+        local one = attrOf(&f.attrs, "field")
+        if one == nil { continue }
+        switch fallbackOf(one) {
+            case Option.Some(text) { assignDefault(out, &fill("{}.{}", ty, f.name.asStr()), f, &text) }
+            case Option.None {
+                if !isNumber(&f.ty) && !oneOf(&f.ty, "bool String") { out.line(fill("d.field(&self.{})", f.name.asStr()).asStr()) }
+            }
+        }
+    }
+    out.close()
+
+    out.open("fn ulakWrite<S, W>(self: *S, w: *W) {")
+    if rest.length() > 0 { out.line(fill("w.keep(&self.{})", rest.asStr()).asStr()) }
+    for s in slots {
+        local f = d.fields.get(s.field)
+        if s.member >= 0 {
+            out.line(fill("self.{}.ulakPutCase(w, {} as u32, {} as u32)", f.name.asStr(), s.member, s.number).asStr())
+        } else {
+            local o = flagsOf(&f.name, attrOf(&f.attrs, "field"), &f.ty)
+            out.line(fill("w.field({} as u32, &self.{}, {} as u32)", s.number, f.name.asStr(), o).asStr())
+        }
+    }
+    out.close()
+
+    out.open("fn ulakRead<S, R>(self: *S, r: *R) {")
+    out.open("while r.next() {")
+    out.open("switch r.number {")
+    for s in slots {
+        local f = d.fields.get(s.field)
+        if s.member >= 0 {
+            out.line(fill("case {} {{ self.{}.ulakGetCase(r, {} as u32) }}", s.number, f.name.asStr(), s.member).asStr())
+        } else {
+            local o = flagsOf(&f.name, attrOf(&f.attrs, "field"), &f.ty)
+            out.line(fill("case {} {{ r.field(&self.{}, {} as u32) }}", s.number, f.name.asStr(), o).asStr())
+        }
+    }
+    if rule.equals("keep") {
+        out.line(fill("default {{ r.keep(&self.{}) }}", rest.asStr()).asStr())
+    } else {
+        out.line(rule.equals("error") ? "default { r.refuse() }" : "default { r.skip() }")
+    }
+    out.close()
+    out.close()
+    out.line("if r.failed { r.trace(self.ulakFieldName(r.number)) }")
+    out.close()
+
+    out.open("fn ulakCheck<S, C>(self: *S, c: *C) {")
+    for f, i in d.fields {
+        local one = attrOf(&f.attrs, "field")
+        local name = f.name.asStr()
+        if f.has("skip") || f.has("unknown") { continue }
+        if one == nil {
+            out.line(fill("self.{}.ulakCheckCases(c)", name).asStr())
+            continue
+        }
+        local where = fill("{}.{}", ty, name)
+        local label = quote(&optionOr(one, "name", name))
+        local o = flagsOf(&where, one, &f.ty)
+        if !isNumber(&f.ty) && !f.ty.equals("bool") { out.line(fill("c.field({}, &self.{}, {} as u32)", label.asStr(), name, o).asStr()) }
+        local range = rangeOf(&where, one)
+        if range.length() > 0 { out.line(fill("c.range({}, &self.{}, {} as u32, {})", label.asStr(), name, o, range.asStr()).asStr()) }
+        local pattern = optionOr(one, "pattern", "")
+        if pattern.length() > 0 { out.line(fill("c.pattern({}, &self.{}, {})", label.asStr(), name, quote(&pattern).asStr()).asStr()) }
+    }
+    out.close()
+
+    out.open("fn ulakDescribe<S, C>(self: *S, c: *C) {")
+    out.line(fill("local m = c.begin({}, {})", quote(&optionOr(a, "name", ty)).asStr(), quote(&optionOr(a, "package", "")).asStr()).asStr())
+    out.line("if m == nil { return }")
+    if !rule.equals("drop") { out.line(fill("m.setUnknown({})", rule.equals("keep") ? 1 : 2).asStr()) }
+    for g in gone { out.line(fill("m.addReserved({}, {})", g.0, g.1).asStr()) }
+    for s in slots {
+        local f = d.fields.get(s.field)
+        local name = f.name.asStr()
+        if s.member >= 0 {
+            out.line(fill("self.{}.ulakAddCase(m, c, {} as u32, {} as u32, {})", name, s.member, s.number, quote(&f.name).asStr()).asStr())
+            continue
+        }
+        local one = attrOf(&f.attrs, "field")
+        out.indent()
+        out.putString(&fill("m.addField({}, {}, c.typeOf(&self.{}, {} as u32)", s.number, quote(&optionOr(one, "name", name)).asStr(), name,
+            flagsOf(&f.name, one, &f.ty)))
+        for key in ["min", "max", "pattern"] {
+            local text = optionOr(one, *key, "")
+            if text.length() > 0 { out.putString(&fill(".{}({})", *key, quote(&text).asStr())) }
+        }
+        switch fallbackOf(one) {
+            case Option.Some(text) { out.putString(&fill(".default({})", quote(&text).asStr())) }
+            case Option.None { }
+        }
+        if word(one, "map") { out.put(".map()") }
+        if word(one, "deprecated") { out.put(".deprecated()") }
+        out.put(")\n")
+    }
+    out.close()
+
+    out.open(fill("fn ulakFieldName(self: *{}, n: u32) -> str {{", ty).asStr())
+    for f, i in d.fields {
+        local many = attrOf(&f.attrs, "oneof")
+        if many != nil { out.line(fill("self.{}.ulakCases{}()", f.name.asStr(), many.args.length() as u64).asStr()) }
+    }
+    out.open("switch n {")
+    for s in slots {
+        local f = d.fields.get(s.field)
+        if s.member >= 0 {
+            out.line(fill("case {} {{ return self.{}.ulakCaseName({}) }}", s.number, f.name.asStr(), s.member).asStr())
+        } else {
+            local label = optionOr(attrOf(&f.attrs, "field"), "name", f.name.asStr())
+            out.line(fill("case {} {{ return {} }}", s.number, quote(&label).asStr()).asStr())
+        }
+    }
+    out.line("default { return \"\" }")
+    out.close()
+    out.close()
+    out.close()
+}

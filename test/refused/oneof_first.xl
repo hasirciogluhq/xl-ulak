@@ -1,0 +1,11 @@
+// expect: the first member is what a new message has
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown
+from "std" import String, Vec, Option
+
+@ulak
+enum A {
+    Mail(String)
+    None
+}
+
+@entry fn main() -> i32 { return 0 }

@@ -1,0 +1,66 @@
+// The bytes every format is made of: base-128 varints, little-endian numbers, and lengths that are only known once the
+// value behind them is written. `xl-proto` uses these too.
+from "std" import String
+
+/// Appends `v` as a varint: seven bits a byte, the lowest first, the high bit set on every byte but the last.
+export fn putVarint(out: *String, v: u64) {
+    out.reserve(out.len + 10)
+    local x = v
+    while x >= 0x80 {
+        out.ptr[out.len] = (x as u8) | 0x80
+        out.len++
+        x = x >> 7
+    }
+    out.ptr[out.len] = x as u8
+    out.len++
+    out.ptr[out.len] = 0
+}
+
+/// Appends the lowest `n` bytes of `v`, the lowest first.
+export fn putFixed(out: *String, v: u64, n: usize) {
+    out.reserve(out.len + n)
+    for i in 0..n { out.ptr[out.len + i] = (v >> (8 * i as u64)) as u8 }
+    out.len += n
+    out.ptr[out.len] = 0
+}
+
+/// Makes room for a length of one byte and returns its place.
+export fn openLength(out: *String) -> usize {
+    out.push(0)
+    return out.len - 1
+}
+
+/// Writes the number of bytes after `at` into the room `openLength` made. A length from 128 on takes more than one byte: what
+/// is behind it moves back.
+export fn closeLength(out: *String, at: usize) {
+    local length = out.len - at - 1
+    local extra: usize = 0
+    for local rest = length >> 7; rest > 0; rest = rest >> 7 { extra++ }
+    if extra > 0 {
+        out.reserve(out.len + extra)
+        for local i = length; i > 0; i-- { out.ptr[at + extra + i] = out.ptr[at + i] }
+        out.len += extra
+        out.ptr[out.len] = 0
+    }
+    local rest = length
+    for i in 0..extra {
+        out.ptr[at + i] = (rest as u8) | 0x80
+        rest = rest >> 7
+    }
+    out.ptr[at + extra] = rest as u8
+}
+
+/// 0, -1, 1, -2, 2 ... as 0, 1, 2, 3, 4 ...: a small negative number stays a short varint.
+export fn zigzag(v: i64) -> u64 { return (v << 1) as u64 ^ (v >> 63) as u64 }
+
+export fn unzigzag(v: u64) -> i64 { return (v >> 1) as i64 ^ (0 - (v & 1) as i64) }
+
+/// True when `v` fits a signed number of `bits` bits.
+export fn fitsInt(v: i64, bits: u32) -> bool {
+    if bits >= 64 { return true }
+    local half = 1 as i64 << (bits as i64 - 1)
+    return v >= 0 - half && v < half
+}
+
+/// True when `v` fits an unsigned number of `bits` bits.
+export fn fitsUint(v: u64, bits: u32) -> bool { return bits >= 64 || v >> bits as u64 == 0 }

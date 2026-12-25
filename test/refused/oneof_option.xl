@@ -1,0 +1,11 @@
+// expect: `bytes` names Male, which is no member with a payload
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown
+from "std" import String, Vec, Option
+
+@ulak(bytes = "Male")
+enum A {
+    None
+    Mail(String)
+}
+
+@entry fn main() -> i32 { return 0 }

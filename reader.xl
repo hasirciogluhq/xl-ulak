@@ -1,0 +1,291 @@
+// The Ulak format, read (docs/format.md). The input is not trusted: every length is compared with what is left before it is
+// used, and `Limits` bounds the depth, the size and the number of elements.
+//
+// The first thing that is wrong ends the decode: `failed` is set, every later call returns zero or false, and the messages
+// on the way out put the names of their fields into `problem.path`.
+from "std" import String, Vec, format
+from "std/encoding/utf8" import utf8Valid
+from "std/str" import fromParts
+from "types" import Shape, FIXED
+from "problem" import Problem, ProblemKind
+from "codec" import ulakGet, ulakFresh
+from "buffer" import unzigzag, fitsInt, fitsUint
+from "unknown" import Unknown
+from "writer" import Wire, ULAK_VERSION_1, FORMAT_ULAK
+
+/// What a decode accepts. The defaults suit messages between services; lower them for a public endpoint.
+export struct Limits {
+    /// Bytes of the whole input.
+    size: usize
+    /// Messages inside messages.
+    depth: u32
+    /// Elements of all lists together.
+    items: usize
+}
+
+export fn defaultLimits() -> Limits {
+    return Limits { size: 64 * 1024 * 1024, depth: 100, items: 4 * 1024 * 1024 }
+}
+
+/// The highest number a field can have, as in Protobuf.
+export const MAX_FIELD: u64 = 536870911
+
+/// What `open` and `list` leave to `close` and `item`.
+export struct ReadFrame {
+    end: usize
+    outerEnd: usize
+    number: u32
+    wire: Wire
+}
+
+export class UlakReader {
+    data: *u8
+    at: usize
+    /// The end of the message or list that is being read.
+    end: usize
+    /// The field whose key was read last, and the kind of its value.
+    number: u32
+    wire: Wire
+    depth: u32
+    items: usize
+    limits: Limits
+    failed: bool
+    problem: Problem
+
+    /// Reads `input`, which must live as long as the reader.
+    fn init(self, input: *String, limits: *Limits) {
+        self.data = input.ptr
+        self.at = 1
+        self.end = input.length()
+        self.number = 0
+        self.wire = Wire.Zero
+        self.depth = 0
+        self.items = 0
+        self.limits = *limits
+        self.failed = false
+        self.problem = Problem(ProblemKind.Malformed, "")
+        if self.end > limits.size {
+            self.fail(ProblemKind.LimitExceeded, "the input is longer than the limit")
+        } else if self.end == 0 {
+            self.fail(ProblemKind.Truncated, "the input is empty")
+        } else if self.data[0] != ULAK_VERSION_1 {
+            self.fail(ProblemKind.BadVersion, "the input is not a message of the Ulak format, version 1")
+        }
+    }
+
+    /// The value of the current field, of any type a field can have; false when it was skipped.
+    fn field<T>(self, p: *T, o: u32) -> bool { return ulakGet(self, p, o) }
+
+    /// A new value of the type `p` points to, with its defaults.
+    fn fresh<T>(self, p: *T) -> T { return ulakFresh(p) }
+
+    fn fail(self, kind: ProblemKind, message: str) {
+        if self.failed { return }
+        self.failed = true
+        self.problem = Problem(kind, message)
+        self.problem.offset = self.at
+    }
+
+    /// Puts the name of the field that failed in front of the path.
+    fn trace(self, name: str) {
+        if name.len > 0 { self.problem.within(name) }
+    }
+
+    fn varint(self) -> u64 {
+        local v: u64 = 0
+        local shift: u64 = 0
+        while !self.failed {
+            if self.at >= self.end {
+                self.fail(ProblemKind.Truncated, "the input ends inside a number")
+                break
+            }
+            local b = self.data[self.at]
+            if (shift == 63 && b > 1) || (b == 0 && shift > 0) {
+                self.fail(ProblemKind.Malformed, "a number is longer than it needs to be")
+                break
+            }
+            self.at++
+            v = v | (b & 0x7f) as u64 << shift
+            if b < 0x80 { return v }
+            shift += 7
+        }
+        return 0
+    }
+
+    /// The number of bytes of a block, all of them inside the message.
+    fn length(self) -> usize {
+        local n = self.varint()
+        if n > (self.end - self.at) as u64 {
+            self.fail(ProblemKind.Truncated, "a value is longer than what is left of the message")
+            return 0
+        }
+        return n as usize
+    }
+
+    fn fixed(self, size: usize) -> u64 {
+        if self.failed { return 0 }
+        if self.end - self.at < size {
+            self.fail(ProblemKind.Truncated, "the input ends inside a number")
+            return 0
+        }
+        local v: u64 = 0
+        for i in 0..size { v = v | self.data[self.at + i] as u64 << (8 * i as u64) }
+        self.at += size
+        return v
+    }
+
+    /// Reads the next key; false at the end of the message.
+    fn next(self) -> bool {
+        if self.failed || self.at >= self.end { return false }
+        local key = self.varint()
+        if self.failed { return false }
+        local number = self.number as u64 + (key >> 3)
+        if key >> 3 == 0 || key >> 3 > MAX_FIELD || number > MAX_FIELD || (key & 7) == 7 {
+            self.fail(ProblemKind.Malformed, "a key is not valid")
+            return false
+        }
+        self.number = number as u32
+        self.wire = (key & 7) as u32 as Wire
+        return true
+    }
+
+    fn accept(self, shape: Shape) -> bool {
+        if self.failed { return false }
+        if self.wire as u32 == shape as u32 || self.wire == Wire.Zero || (self.wire == Wire.One && shape == Shape.Varint) { return true }
+        self.fail(ProblemKind.WrongType, "the value is of another type than the field")
+        return false
+    }
+
+    /// The varint of the current value.
+    fn number64(self) -> u64 {
+        if self.wire == Wire.Zero { return 0 }
+        if self.wire == Wire.One { return 1 }
+        return self.varint()
+    }
+
+    fn outOfRange(self) { self.fail(ProblemKind.OutOfRange, "the number does not fit the type of the field") }
+
+    fn int(self, bits: u32, o: u32) -> i64 {
+        local v: i64 = 0
+        if (o & FIXED) == 0 {
+            v = unzigzag(self.number64())
+        } else if self.wire != Wire.Zero {
+            v = bits == 64 ? self.fixed(8) as i64 : self.fixed(4) as u32 as i32 as i64
+        }
+        if fitsInt(v, bits) { return v }
+        self.outOfRange()
+        return 0
+    }
+
+    fn uint(self, bits: u32, o: u32) -> u64 {
+        local v: u64 = 0
+        if (o & FIXED) == 0 {
+            v = self.number64()
+        } else if self.wire != Wire.Zero {
+            v = self.fixed(bits == 64 ? 8 : 4)
+        }
+        if fitsUint(v, bits) { return v }
+        self.outOfRange()
+        return 0
+    }
+
+    fn enumNumber(self) -> i32 { return self.int(32, 0) as i32 }
+
+    fn flag(self) -> bool {
+        local v = self.number64()
+        if v > 1 { self.outOfRange() }
+        return v == 1
+    }
+
+    fn fixed4(self) -> u32 { return self.wire == Wire.Zero ? 0 as u32 : self.fixed(4) as u32 }
+
+    fn fixed8(self) -> u64 { return self.wire == Wire.Zero ? 0 as u64 : self.fixed(8) }
+
+    /// Replaces `s` with the bytes of the value, which must be UTF-8 when `text` is set.
+    fn block(self, s: *String, text: bool) {
+        s.clear()
+        if self.wire == Wire.Zero { return }
+        local n = self.length()
+        if self.failed || n == 0 { return }
+        if text && !utf8Valid(&self.data[self.at], n) {
+            self.fail(ProblemKind.BadText, "the text is not valid UTF-8")
+            return
+        }
+        s.append(fromParts(&self.data[self.at], n))
+        self.at += n
+    }
+
+    fn open(self) -> ReadFrame {
+        local f = ReadFrame { end: self.end, outerEnd: self.end, number: self.number, wire: self.wire }
+        self.depth++
+        if self.depth > self.limits.depth { self.fail(ProblemKind.LimitExceeded, "there are too many messages inside each other") }
+        local n = self.wire == Wire.Zero ? 0 as usize : self.length()
+        self.end = self.at + n
+        self.number = 0
+        return f
+    }
+
+    fn close(self, f: *ReadFrame) {
+        self.end = f.end
+        self.number = f.number
+        self.depth--
+    }
+
+    fn list(self, shape: Shape) -> ReadFrame {
+        local f = ReadFrame { end: self.at, outerEnd: self.end, number: self.number, wire: shape as u32 as Wire }
+        if self.failed || self.wire == Wire.Zero { return f }
+        if self.wire != Wire.List {
+            self.fail(ProblemKind.WrongType, "the value is not a list")
+            return f
+        }
+        local n = self.length()
+        if self.failed { return f }
+        if n == 0 || self.data[self.at] as u32 != shape as u32 {
+            self.fail(ProblemKind.WrongType, "the elements are of another type than the field")
+            return f
+        }
+        f.end = self.at + n
+        self.at++
+        self.end = f.end
+        return f
+    }
+
+    /// Goes to the next element; false behind the last one.
+    fn item(self, f: *ReadFrame) -> bool {
+        if self.failed || self.at >= f.end {
+            self.end = f.outerEnd
+            return false
+        }
+        self.items++
+        if self.items > self.limits.items {
+            self.fail(ProblemKind.LimitExceeded, "there are too many elements")
+            return false
+        }
+        self.wire = f.wire
+        return true
+    }
+
+    /// Goes over the value of the current field.
+    fn skip(self) {
+        if self.wire == Wire.Varint { self.varint() }
+        if self.wire == Wire.Fixed4 { self.fixed(4) }
+        if self.wire == Wire.Fixed8 { self.fixed(8) }
+        if self.wire == Wire.Block || self.wire == Wire.List {
+            local n = self.length()
+            self.at += n
+        }
+    }
+
+    /// Goes over the value of the current field and keeps it in `u`.
+    fn keep(self, u: *Unknown) {
+        local start = self.at
+        self.skip()
+        if self.failed { return }
+        local raw = String(1, self.wire as u32 as u8)
+        if self.at > start { raw.append(fromParts(&self.data[start], self.at - start)) }
+        u.add(FORMAT_ULAK, self.number, raw)
+    }
+
+    /// The message does not have the current field and does not allow others.
+    fn refuse(self) { self.fail(ProblemKind.UnknownField, format("there is no field {}", self.number as u64).asStr()) }
+}

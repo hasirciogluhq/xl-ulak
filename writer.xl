@@ -1,0 +1,186 @@
+// The Ulak format, written (docs/format.md).
+from "std" import String
+from "types" import Shape, FIXED
+from "codec" import ulakPut
+from "buffer" import putVarint, putFixed, openLength, closeLength, zigzag
+from "unknown" import Unknown
+
+/// The first byte of every encoded message: version 1 of the format. No UTF-8 text and no MessagePack value starts with it.
+export const ULAK_VERSION_1: u8 = 0xc1
+
+/// What `Unknown.format` says for fields of this format.
+export const FORMAT_ULAK: u8 = 1
+
+/// The kinds of value a key names; `Varint` to `Block` are those of `Shape`.
+export enum Wire: u32 {
+    Varint = 0
+    Fixed4
+    Fixed8
+    Block
+    /// A block that starts with the wire kind of its elements, one byte, and holds the elements without keys.
+    List
+    /// The varint 0, a zero float or an empty block, without a value behind the key.
+    Zero
+    /// The varint 1.
+    One
+}
+
+/// What `open` and `list` leave to `close`.
+export struct WriteFrame {
+    /// The place of the length.
+    at: usize
+    /// The place of the key, the same as `at` for an element of a list.
+    key: usize
+    /// The number of the field, and of the one before it.
+    number: u32
+    last: u32
+    extra: *Unknown
+    next: usize
+}
+
+export class UlakWriter {
+    out: String
+    /// The number of the last key of this message: a key holds the difference to it.
+    last: u32
+    /// The unknown fields of this message and the first one that is not written yet.
+    extra: *Unknown
+    next: usize
+
+    fn init(self) {
+        self.out = String()
+        self.out.push(ULAK_VERSION_1)
+        self.last = 0
+        self.extra = nil
+        self.next = 0
+    }
+
+    /// Field `n`, of any type a field can have; the generated code calls this one.
+    fn field<T>(self, n: u32, p: *T, o: u32) { ulakPut(self, n, p, o) }
+
+    /// The key of field `n`, after the unknown fields with a lower number.
+    fn key(self, n: u32, wire: Wire) {
+        if self.extra != nil { self.unknownBefore(n) }
+        putVarint(&self.out, (n - self.last) as u64 << 3 | wire as u32 as u64)
+        self.last = n
+    }
+
+    fn unknownBefore(self, n: u32) {
+        while self.next < self.extra.fields.length() {
+            local f = self.extra.fields.get(self.next)
+            if f.number > n { return }
+            self.next++
+            if f.number == n || f.number <= self.last { continue }
+            putVarint(&self.out, (f.number - self.last) as u64 << 3 | f.raw.at(0) as u64)
+            self.out.append(f.raw.asStr()[1..])
+            self.last = f.number
+        }
+    }
+
+    fn varint(self, n: u32, v: u64) {
+        if n == 0 {
+            putVarint(&self.out, v)
+        } else if v < 2 {
+            self.key(n, v == 0 ? Wire.Zero : Wire.One)
+        } else {
+            self.key(n, Wire.Varint)
+            putVarint(&self.out, v)
+        }
+    }
+
+    fn fixed(self, n: u32, v: u64, size: usize) {
+        if n != 0 && v == 0 {
+            self.key(n, Wire.Zero)
+            return
+        }
+        if n != 0 { self.key(n, size == 8 ? Wire.Fixed8 : Wire.Fixed4) }
+        putFixed(&self.out, v, size)
+    }
+
+    fn int(self, n: u32, v: i64, bits: u32, o: u32) {
+        if (o & FIXED) != 0 {
+            self.fixed(n, v as u64, bits == 64 ? 8 : 4)
+        } else {
+            self.varint(n, zigzag(v))
+        }
+    }
+
+    fn uint(self, n: u32, v: u64, bits: u32, o: u32) {
+        if (o & FIXED) != 0 {
+            self.fixed(n, v, bits == 64 ? 8 : 4)
+        } else {
+            self.varint(n, v)
+        }
+    }
+
+    fn enumNumber(self, n: u32, v: i32) { self.varint(n, zigzag(v as i64)) }
+
+    fn flag(self, n: u32, v: bool) { self.varint(n, v ? 1 : 0) }
+
+    fn float(self, n: u32, bits: u32) { self.fixed(n, bits as u64, 4) }
+
+    fn double(self, n: u32, bits: u64) { self.fixed(n, bits, 8) }
+
+    fn block(self, n: u32, s: *String) {
+        if n != 0 && s.length() == 0 {
+            self.key(n, Wire.Zero)
+            return
+        }
+        if n != 0 { self.key(n, Wire.Block) }
+        putVarint(&self.out, s.length() as u64)
+        self.out.append(s)
+    }
+
+    fn open(self, n: u32) -> WriteFrame {
+        if n != 0 && self.extra != nil { self.unknownBefore(n) }
+        local f = WriteFrame { at: 0, key: self.out.length(), number: n, last: self.last, extra: self.extra, next: self.next }
+        if n != 0 { self.key(n, Wire.Block) }
+        f.at = openLength(&self.out)
+        self.last = 0
+        self.extra = nil
+        self.next = 0
+        return f
+    }
+
+    /// Ends the message. Without a single field in it the key says so, or goes too when `leaveOut` is set.
+    fn close(self, f: *WriteFrame, leaveOut: bool) {
+        self.finish()
+        self.last = f.number != 0 ? f.number : f.last
+        if f.number != 0 && self.out.length() == f.at + 1 {
+            if leaveOut {
+                self.out.len = f.key
+                self.last = f.last
+            } else {
+                self.out.len = f.at
+                self.out.ptr[f.key] = (self.out.ptr[f.key] & 0xf8) | Wire.Zero as u32 as u8
+            }
+            self.out.ptr[self.out.len] = 0
+        } else {
+            closeLength(&self.out, f.at)
+        }
+        self.extra = f.extra
+        self.next = f.next
+    }
+
+    fn list(self, n: u32, shape: Shape, o: u32) -> WriteFrame {
+        self.key(n, Wire.List)
+        local f = WriteFrame { at: openLength(&self.out), key: 0, number: n, last: self.last, extra: nil, next: 0 }
+        self.out.push(shape as u32 as u8)
+        return f
+    }
+
+    fn closeList(self, f: *WriteFrame) { closeLength(&self.out, f.at) }
+
+    /// Called before the fields: writes the fields of `u` between them, by number.
+    fn keep(self, u: *Unknown) {
+        if u.format != FORMAT_ULAK || u.length() == 0 { return }
+        self.extra = u
+        self.next = 0
+    }
+
+    /// Ends a message: the unknown fields behind the last known one.
+    fn finish(self) {
+        if self.extra == nil { return }
+        self.unknownBefore(0xffffffff as u32)
+        self.extra = nil
+    }
+}

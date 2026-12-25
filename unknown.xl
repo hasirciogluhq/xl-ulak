@@ -1,0 +1,40 @@
+// Fields a program does not know, kept so that they are still there when the message is written again.
+from "std" import String, Vec
+
+/// One of them: its number and its bytes as they came, in the format they came in.
+export class UnknownField {
+    number: u32
+    raw: String
+
+    fn init(self, number: u32, raw: String) {
+        self.number = number
+        self.raw = raw
+    }
+}
+
+/// The type of a field marked `@unknown`. A message is written with them only in the format it was read from.
+export class Unknown {
+    /// The format of `fields`: `FORMAT_ULAK`, or the number of another format; 0 while there are none.
+    format: u8
+    fields: Vec<UnknownField>
+
+    fn init(self) {
+        self.format = 0
+        self.fields = Vec<UnknownField>()
+    }
+
+    fn length(self) -> usize { return self.fields.length() }
+
+    fn add(self, format: u8, number: u32, raw: String) {
+        if self.format != format {
+            self.fields.clear()
+            self.format = format
+        }
+        self.fields.push(UnknownField(number, raw))
+    }
+
+    fn clear(self) {
+        self.fields.clear()
+        self.format = 0
+    }
+}

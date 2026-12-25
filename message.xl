@@ -1,0 +1,53 @@
+// Encode and decode of a struct or class with `@ulak`, in the Ulak format.
+from "std" import String, Option, Result
+from "codec" import ulakFresh
+from "types" import UlakMessage
+from "problem" import Problem
+from "check" import Checker
+from "model" import Catalog
+from "writer" import UlakWriter
+from "reader" import UlakReader, Limits, defaultLimits
+
+/// The bytes of `v` in the Ulak format. They are not checked against the rules of the message: that is `check`.
+export fn encode<T: UlakMessage>(v: *T) -> String {
+    local w = UlakWriter()
+    v.ulakWrite(&w)
+    w.finish()
+    return w.out.clone()
+}
+
+/// Reads a message and checks its rules.
+export fn decode<T: UlakMessage>(input: *String) -> Result<T, Problem> {
+    local limits = defaultLimits()
+    return decodeWithin<T>(input, &limits)
+}
+
+/// The same with limits of your own.
+export fn decodeWithin<T: UlakMessage>(input: *String, limits: *Limits) -> Result<T, Problem> {
+    local v = ulakFresh(nil as *T)
+    local r = UlakReader(input, limits)
+    v.ulakRead(&r)
+    if r.failed { return Result.Err(r.problem.clone()) }
+    switch check(&v) {
+        case Option.Some(p) { return Result.Err(p) }
+        case Option.None { return Result.Ok(v) }
+    }
+}
+
+/// The first rule `v` breaks: `min`, `max`, `pattern`, or text that is not UTF-8.
+export fn check<T: UlakMessage>(v: *T) -> Option<Problem> {
+    local c = Checker()
+    v.ulakCheck(&c)
+    if c.failed { return Option.Some(c.problem.clone()) }
+    return Option.None
+}
+
+/// A new `T` with the defaults of its fields.
+export fn create<T: UlakMessage>() -> T { return ulakFresh(nil as *T) }
+
+/// The definition of `T` and of every type in its fields.
+export fn modelOf<T: UlakMessage>() -> Catalog {
+    local c = Catalog()
+    (nil as *T).ulakDescribe(&c)
+    return c
+}

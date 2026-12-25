@@ -1,0 +1,10 @@
+// expect: there is no option `maxx`
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown
+from "std" import String, Vec, Option
+
+@ulak
+struct A {
+    @field(1, maxx = 3) a: i32
+}
+
+@entry fn main() -> i32 { return 0 }

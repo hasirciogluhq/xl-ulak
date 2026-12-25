@@ -1,0 +1,30 @@
+// Bytes as hexadecimal text and back, to write them down in the tests.
+from "std" import String
+
+const DIGITS = "0123456789abcdef"
+
+export fn hex(s: *String) -> String {
+    local out = String()
+    for i in 0..s.length() {
+        out.push(DIGITS[(s.at(i) >> 4) as usize])
+        out.push(DIGITS[(s.at(i) & 15) as usize])
+    }
+    return out
+}
+
+/// Spaces are left out.
+export fn unhex(s: str) -> String {
+    local out = String()
+    local high = -1
+    for c in s {
+        if c == b' ' { continue }
+        local d = (c >= b'a' ? c - b'a' + 10 : c - b'0') as i32
+        if high < 0 {
+            high = d
+            continue
+        }
+        out.push((high * 16 + d) as u8)
+        high = -1
+    }
+    return out
+}

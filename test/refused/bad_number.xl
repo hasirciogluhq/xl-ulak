@@ -1,0 +1,10 @@
+// expect: `0` is no field number
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown
+from "std" import String, Vec, Option
+
+@ulak
+struct A {
+    @field(0) a: i32
+}
+
+@entry fn main() -> i32 { return 0 }

@@ -1,0 +1,504 @@
+// The definition of a message as a value: what the builder makes, what `@ulak` makes through the same calls, and what other
+// packages read to turn a message into something else (`xl-proto` writes it as `.proto`).
+//
+//   local c = Catalog()
+//   c.add(Ulak("User").package("app.v1")
+//       .field(1, "id", u64Type())
+//       .field(2, "name", stringType().min(1).max(64))
+//       .field(3, "age", i32Type().default(18))
+//       .build())
+from "std" import String, Vec, Option, Box, format
+from "std/regex" import regexCompile
+from "types" import UlakMessage, UlakEnum, UlakInt, UlakUint, ALWAYS, ZIGZAG, FIXED, BYTES, EXPANDED
+from "problem" import Problem, ProblemKind
+from "reader" import MAX_FIELD
+
+export enum Kind: u32 {
+    I8 = 1
+    I16
+    I32
+    I64
+    U8
+    U16
+    U32
+    U64
+    F32
+    F64
+    Bool
+    /// UTF-8 text, or any bytes with the flag `BYTES`.
+    Text
+    /// A message or an enum of the catalog, by name.
+    Named
+}
+
+/// The type of a field and everything `@field` can say about it. The methods return the type, so they are chained.
+export class Type {
+    kind: Kind
+    /// The name of a `Named` type.
+    name: String
+    list: bool
+    optional: bool
+    /// `ALWAYS`, `ZIGZAG`, `FIXED`, `BYTES`, `EXPANDED`.
+    flags: u32
+    /// The numbers as text, empty without one.
+    low: String
+    high: String
+    regex: String
+    hasDefault: bool
+    fallback: String
+    deprecated: bool
+    /// The list is a map: its elements are messages with the fields 1, the key, and 2, the value.
+    map: bool
+    /// The name of the oneof the field is a member of, else empty.
+    group: String
+
+    fn init(self, kind: Kind) {
+        self.kind = kind
+        self.name = String()
+        self.list = false
+        self.optional = false
+        self.flags = 0
+        self.low = String()
+        self.high = String()
+        self.regex = String()
+        self.hasDefault = false
+        self.fallback = String()
+        self.deprecated = false
+        self.map = false
+        self.group = String()
+    }
+
+    fn clone(self) -> Type {
+        local t = Type(self.kind)
+        t.name = self.name.clone()
+        t.list = self.list
+        t.optional = self.optional
+        t.flags = self.flags
+        t.low = self.low.clone()
+        t.high = self.high.clone()
+        t.regex = self.regex.clone()
+        t.hasDefault = self.hasDefault
+        t.fallback = self.fallback.clone()
+        t.deprecated = self.deprecated
+        t.map = self.map
+        t.group = self.group.clone()
+        return t
+    }
+
+    /// Neither a list, nor optional, nor in a oneof: the value is always there.
+    fn isPlain(self) -> bool { return !self.list && !self.optional && self.group.length() == 0 }
+
+    fn has(self, flag: u32) -> bool { return (self.flags & flag) != 0 }
+}
+
+impl Type {
+    /// The smallest value of a number, the fewest characters of a text (bytes with `bytes`) or elements of a list.
+    fn min(self: Type, v: i64) -> Type { return self.min(format("{}", v).asStr()) }
+    fn min(self: Type, v: f64) -> Type { return self.min(format("{}", v).asStr()) }
+    fn min(self: Type, v: str) -> Type {
+        self.low = String(v)
+        return self
+    }
+
+    fn max(self: Type, v: i64) -> Type { return self.max(format("{}", v).asStr()) }
+    fn max(self: Type, v: f64) -> Type { return self.max(format("{}", v).asStr()) }
+    fn max(self: Type, v: str) -> Type {
+        self.high = String(v)
+        return self
+    }
+
+    /// The regular expression a text must match, in the syntax of `std/regex`.
+    fn pattern(self: Type, v: str) -> Type {
+        self.regex = String(v)
+        return self
+    }
+
+    /// The value of a field that is not there. The field is written also when it is zero.
+    fn default(self: Type, v: i64) -> Type { return self.default(format("{}", v).asStr()) }
+    fn default(self: Type, v: f64) -> Type { return self.default(format("{}", v).asStr()) }
+    fn default(self: Type, v: bool) -> Type { return self.default(v ? "true" : "false") }
+    fn default(self: Type, v: str) -> Type {
+        self.hasDefault = true
+        self.fallback = String(v)
+        self.flags = self.flags | ALWAYS
+        return self
+    }
+
+    /// A list of this type.
+    fn list(self: Type) -> Type {
+        self.list = true
+        return self
+    }
+
+    /// The value may be missing, which is not the same as zero.
+    fn optional(self: Type) -> Type {
+        self.optional = true
+        return self
+    }
+
+    fn bytes(self: Type) -> Type { return self.with(BYTES) }
+    fn fixed(self: Type) -> Type { return self.with(FIXED) }
+    fn zigzag(self: Type) -> Type { return self.with(ZIGZAG) }
+    fn expanded(self: Type) -> Type { return self.with(EXPANDED) }
+
+    fn with(self: Type, flags: u32) -> Type {
+        self.flags = self.flags | flags
+        return self
+    }
+
+    fn deprecated(self: Type) -> Type {
+        self.deprecated = true
+        return self
+    }
+
+    fn map(self: Type) -> Type {
+        self.map = true
+        return self
+    }
+
+    fn oneof(self: Type, group: str) -> Type {
+        self.group = String(group)
+        return self
+    }
+}
+
+export fn i8Type() -> Type { return Type(Kind.I8) }
+export fn i16Type() -> Type { return Type(Kind.I16) }
+export fn i32Type() -> Type { return Type(Kind.I32) }
+export fn i64Type() -> Type { return Type(Kind.I64) }
+export fn u8Type() -> Type { return Type(Kind.U8) }
+export fn u16Type() -> Type { return Type(Kind.U16) }
+export fn u32Type() -> Type { return Type(Kind.U32) }
+export fn u64Type() -> Type { return Type(Kind.U64) }
+export fn f32Type() -> Type { return Type(Kind.F32) }
+export fn f64Type() -> Type { return Type(Kind.F64) }
+export fn boolType() -> Type { return Type(Kind.Bool) }
+export fn stringType() -> Type { return Type(Kind.Text) }
+export fn bytesType() -> Type { return Type(Kind.Text).bytes() }
+
+/// A message or an enum of the catalog: `Address` of the same package, or `app.v1.Address`.
+export fn namedType(name: str) -> Type {
+    local t = Type(Kind.Named)
+    t.name = String(name)
+    return t
+}
+
+/// A list of `element`.
+export fn listType(element: Type) -> Type { return element.list() }
+
+export class Field {
+    number: u32
+    name: String
+    ty: Type
+
+    fn init(self, number: u32, name: str, ty: Type) {
+        self.number = number
+        self.name = String(name)
+        self.ty = ty
+    }
+
+    fn clone(self) -> Field { return Field(self.number, self.name.asStr(), self.ty.clone()) }
+}
+
+export class Member {
+    number: i32
+    name: String
+
+    fn init(self, number: i32, name: str) {
+        self.number = number
+        self.name = String(name)
+    }
+}
+
+/// Field numbers from `low` to `high`, both included.
+export struct Span {
+    low: u32
+    high: u32
+}
+
+/// What happens to a field the message does not have.
+export enum UnknownRule: u32 {
+    Drop = 0
+    Keep
+    Error
+}
+
+/// A message, or an enum when it has members.
+export class Ulak {
+    name: String
+    package: String
+    fields: Vec<Field>
+    members: Vec<Member>
+    reserved: Vec<Span>
+    unknown: UnknownRule
+
+    fn init(self, name: str) {
+        self.name = String(name)
+        self.package = String()
+        self.fields = Vec<Field>()
+        self.members = Vec<Member>()
+        self.reserved = Vec<Span>()
+        self.unknown = UnknownRule.Drop
+    }
+
+    fn isEnum(self) -> bool { return self.members.length() > 0 }
+
+    /// `app.v1.User`
+    fn fullName(self) -> String {
+        if self.package.length() == 0 { return self.name.clone() }
+        return format("{}.{}", self.package.asStr(), self.name.asStr())
+    }
+
+    /// The field with this name, nil when there is none.
+    fn fieldNamed(self, name: str) -> *Field {
+        for f in self.fields {
+            if f.name.equals(name) { return f }
+        }
+        return nil
+    }
+
+    fn fieldNumbered(self, number: u32) -> *Field {
+        for f in self.fields {
+            if f.number == number { return f }
+        }
+        return nil
+    }
+
+    /// Adds a field in the order of the numbers, which is the order they are written in.
+    fn addField(self, number: u32, name: str, ty: Type) {
+        local at = self.fields.length()
+        while at > 0 && self.fields.get(at - 1).number > number { at-- }
+        self.fields.insert(at, Field(number, name, ty))
+    }
+
+    fn addMember(self, number: i32, name: str) { self.members.push(Member(number, name)) }
+
+    fn addReserved(self, low: u32, high: u32) { self.reserved.push(Span { low: low, high: high }) }
+
+    fn setUnknown(self, rule: u32) { self.unknown = rule as UnknownRule }
+}
+
+impl Ulak {
+    fn package(self: Ulak, name: str) -> Ulak {
+        self.package = String(name)
+        return self
+    }
+
+    fn field(self: Ulak, number: u32, name: str, ty: Type) -> Ulak {
+        self.addField(number, name, ty)
+        return self
+    }
+
+    /// Makes it an enum with this member.
+    fn member(self: Ulak, number: i32, name: str) -> Ulak {
+        self.addMember(number, name)
+        return self
+    }
+
+    /// Field numbers from `low` to `high` must not be used again.
+    fn reserve(self: Ulak, low: u32, high: u32) -> Ulak {
+        self.addReserved(low, high)
+        return self
+    }
+
+    fn unknown(self: Ulak, rule: UnknownRule) -> Ulak {
+        self.unknown = rule
+        return self
+    }
+
+    /// The finished definition. A definition that contradicts itself is a mistake of the program: it panics.
+    fn build(self: Ulak) -> Ulak {
+        switch problemOf(&self) {
+            case Option.Some(p) { panic(p.text().cstr()) }
+            case Option.None { }
+        }
+        return self
+    }
+}
+
+/// Definitions that name each other. `modelOf<T>()` makes one with everything a type needs.
+export class Catalog {
+    types: Vec<*Ulak>
+
+    fn init(self) { self.types = Vec<*Ulak>() }
+
+    fn drop(self) {
+        for t in self.types { delete *t }
+    }
+
+    fn length(self) -> usize { return self.types.length() }
+
+    fn at(self, i: usize) -> *Ulak { return *self.types.get(i) }
+
+    /// Adds a definition; one with the same full name is replaced.
+    fn add(self, u: Ulak) {
+        local name = u.fullName()
+        for t in self.types {
+            if (*t).fullName().equals(&name) {
+                delete *t
+                *t = box(u)
+                return
+            }
+        }
+        self.types.push(box(u))
+    }
+
+    /// The definition with this full name, nil when there is none.
+    fn find(self, name: str) -> *Ulak {
+        for t in self.types {
+            if (*t).fullName().equals(name) { return *t }
+        }
+        return nil
+    }
+
+    /// The definition a field of `owner` means with `name`.
+    fn resolve(self, owner: *Ulak, name: *String) -> *Ulak {
+        local exact = self.find(name.asStr())
+        if exact != nil || owner.package.length() == 0 { return exact }
+        return self.find(format("{}.{}", owner.package.asStr(), name.asStr()).asStr())
+    }
+
+    /// Starts a definition; nil when the catalog has it already, or is just making it.
+    fn begin(self, name: str, package: str) -> *Ulak {
+        local u = Ulak(name)
+        u.package.append(package)
+        if self.find(u.fullName().asStr()) != nil { return nil }
+        self.types.push(box(u))
+        return self.at(self.length() - 1)
+    }
+
+    /// What is wrong with the definitions, None when they are fine.
+    fn check(self) -> Option<Problem> {
+        for t in self.types {
+            local p = problemOf(*t)
+            if p.isSome() { return p }
+            for f in (*t).fields {
+                if f.ty.kind != Kind.Named { continue }
+                local target = self.resolve(*t, &f.ty.name)
+                if target == nil { return bad(*t, f.name.asStr(), format("there is no type {}", f.ty.name.asStr())) }
+                if f.ty.map && (target.fieldNumbered(1) == nil || target.fieldNumbered(2) == nil || target.fields.length() != 2) {
+                    return bad(*t, f.name.asStr(), String("the elements of a map have the fields 1, the key, and 2, the value"))
+                }
+                if f.ty.isPlain() && self.holds(target, *t, self.length()) {
+                    return bad(*t, f.name.asStr(), String("a message inside itself is optional or in a list"))
+                }
+            }
+        }
+        return Option.None
+    }
+
+    /// True when every `outer` has an `inner` in it, at most `depth` messages down.
+    fn holds(self, outer: *Ulak, inner: *Ulak, depth: usize) -> bool {
+        if outer == inner { return true }
+        if depth == 0 { return false }
+        for f in outer.fields {
+            if f.ty.kind != Kind.Named || !f.ty.isPlain() { continue }
+            local target = self.resolve(outer, &f.ty.name)
+            if target != nil && self.holds(target, inner, depth - 1) { return true }
+        }
+        return false
+    }
+
+    /// The type of a field of type `T`; a message or an enum adds its definition to the catalog.
+    fn typeOf<T>(self, p: *T, o: u32) -> Type { return describe(self, p, o).with(o) }
+}
+
+fn box(u: Ulak) -> *Ulak {
+    local p = new Ulak("")
+    *p = u
+    return p
+}
+
+fn describe<T: UlakInt>(c: *Catalog, p: *T, o: u32) -> Type {
+    local bits = p.ulakBits()
+    return Type(bits == 8 ? Kind.I8 : bits == 16 ? Kind.I16 : bits == 32 ? Kind.I32 : Kind.I64)
+}
+
+fn describe<T: UlakUint>(c: *Catalog, p: *T, o: u32) -> Type {
+    local bits = p.ulakBits()
+    return Type(bits == 8 ? Kind.U8 : bits == 16 ? Kind.U16 : bits == 32 ? Kind.U32 : Kind.U64)
+}
+
+fn describe<T: UlakEnum>(c: *Catalog, p: *T, o: u32) -> Type {
+    local full = String(p.ulakName())
+    local dot = full.findLast(".")
+    local cut = dot < 0 ? 0 as usize : dot as usize
+    local first = dot < 0 ? 0 as usize : cut + 1
+    local e = c.begin(full.slice(first, full.length() - first).asStr(), full.slice(0, cut).asStr())
+    if e != nil {
+        for local i: usize = 0; p.ulakMember(i).len > 0; i++ { e.addMember(p.ulakMemberNumber(i), p.ulakMember(i)) }
+    }
+    return namedType(full.asStr())
+}
+
+fn describe<T: UlakMessage>(c: *Catalog, p: *T, o: u32) -> Type {
+    p.ulakDescribe(c)
+    return namedType(p.ulakName())
+}
+
+fn describe<T: UlakMessage>(c: *Catalog, p: *Box<T>, o: u32) -> Type { return describe(c, nil as *T, o) }
+fn describe(c: *Catalog, p: *bool, o: u32) -> Type { return boolType() }
+fn describe(c: *Catalog, p: *f32, o: u32) -> Type { return f32Type() }
+fn describe(c: *Catalog, p: *f64, o: u32) -> Type { return f64Type() }
+fn describe(c: *Catalog, p: *String, o: u32) -> Type { return stringType() }
+fn describe<T>(c: *Catalog, p: *Option<T>, o: u32) -> Type { return describe(c, nil as *T, o).optional() }
+fn describe<T>(c: *Catalog, p: *Vec<T>, o: u32) -> Type { return describe(c, nil as *T, o).list() }
+
+fn bad(u: *Ulak, field: str, message: String) -> Option<Problem> {
+    local p = Problem(ProblemKind.BadDefinition, message.asStr())
+    p.within(field)
+    p.within(u.fullName().asStr())
+    return Option.Some(p)
+}
+
+/// True for a name every format can carry: a letter or `_`, then letters, digits and `_`.
+export fn isName(s: *String) -> bool {
+    for i in 0..s.length() {
+        local c = s.at(i)
+        local letter = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+        if !letter && !(i > 0 && c >= b'0' && c <= b'9') { return false }
+    }
+    return s.length() > 0
+}
+
+/// What is wrong with one definition by itself.
+fn problemOf(u: *Ulak) -> Option<Problem> {
+    if !isName(&u.name) { return bad(u, "", String("the name is not an identifier")) }
+    if u.package.length() > 0 {
+        for part in u.package.split(".") {
+            if !isName(part) { return bad(u, "", String("the package is not identifiers with dots between them")) }
+        }
+    }
+    if u.isEnum() && u.fields.length() > 0 { return bad(u, "", String("an enum has no fields")) }
+    for m, i in u.members {
+        if !isName(&m.name) { return bad(u, m.name.asStr(), String("the name is not an identifier")) }
+        for j in 0..i {
+            if u.members.get(j).name.equals(&m.name) { return bad(u, m.name.asStr(), String("two members have this name")) }
+        }
+    }
+    for f, i in u.fields {
+        local name = f.name.asStr()
+        local t = &f.ty
+        if !isName(&f.name) { return bad(u, name, String("the name is not an identifier")) }
+        if f.number == 0 || f.number as u64 > MAX_FIELD || (f.number >= 19000 && f.number <= 19999) {
+            return bad(u, name, format("{} is no field number: it must be from 1 to 536870911 and not from 19000 to 19999", f.number as u64))
+        }
+        for r in u.reserved {
+            if f.number >= r.low && f.number <= r.high { return bad(u, name, format("the number {} is reserved", f.number as u64)) }
+        }
+        for j in 0..i {
+            local other = u.fields.get(j)
+            if other.number == f.number { return bad(u, name, format("the number {} is taken by {}", f.number as u64, other.name.asStr())) }
+            if other.name.equals(&f.name) { return bad(u, name, String("two fields have this name")) }
+        }
+        if t.list && t.optional { return bad(u, name, String("a list cannot be optional: a missing list is an empty one")) }
+        if t.group.length() > 0 && (t.list || t.optional) { return bad(u, name, String("a member of a oneof is neither a list nor optional")) }
+        if t.hasDefault && (t.list || t.optional || t.group.length() > 0) { return bad(u, name, String("only a plain field has a default")) }
+        if t.map && (!t.list || t.kind != Kind.Named) { return bad(u, name, String("a map is a list of messages")) }
+        if t.regex.length() > 0 {
+            if t.kind != Kind.Text { return bad(u, name, String("only a text has a pattern")) }
+            if regexCompile(&t.regex).isErr() { return bad(u, name, String("the pattern is not a regular expression")) }
+        }
+    }
+    return Option.None
+}

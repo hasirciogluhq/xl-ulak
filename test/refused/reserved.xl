@@ -1,0 +1,10 @@
+// expect: A.a: the number 4 is reserved
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown
+from "std" import String, Vec, Option
+
+@ulak(reserved = "2, 4-6")
+struct A {
+    @field(4) a: i32
+}
+
+@entry fn main() -> i32 { return 0 }
